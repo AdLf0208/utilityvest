@@ -74,6 +74,53 @@ pub fn bank_range(bank: u8, banks: u8) -> Option<(usize, usize)> {
     Some((start, start + HOTBAR_SLOTS))
 }
 
+/// One handler's slot count for a tier (`banks * 9`).
+fn handler_slots(banks: u8) -> usize {
+    usize::from(banks) * HOTBAR_SLOTS
+}
+
+/// The container registered for a vest holds **two** handlers' worth of slots: upstream's
+/// `filters` and `storage` `ComponentItemHandler`s (0.1.2 registered only one). Storage is
+/// the lower half so the already-proven `take`/`swap` slot numbers do not move.
+pub fn container_slot_count(id: &str) -> Option<u32> {
+    slots_for(id).map(|slots| slots * 2)
+}
+
+/// A storage slot in the lower handler half: hotbar index `offset` of `bank` (1-based).
+pub fn storage_slot(bank: u8, offset: usize, banks: u8) -> Option<usize> {
+    bank_range(bank, banks)
+        .and_then(|(start, end)| (start + offset < end).then_some(start + offset))
+}
+
+/// A filter-template slot in the upper handler half. Only `save` writes here; `take`, `store`
+/// and `swap` never address this half, so a template can never be withdrawn as an item.
+pub fn filter_slot(bank: u8, offset: usize, banks: u8) -> Option<usize> {
+    bank_range(bank, banks).and_then(|(start, end)| {
+        (start + offset < end).then_some(handler_slots(banks) + start + offset)
+    })
+}
+
+/// The template ids of the upper (filter) handler, one option per slot. Restock matches
+/// against these, never against what is currently stored.
+pub fn filter_ids_of(container: &[Option<SlotStack>], banks: u8) -> Vec<Option<String>> {
+    let base = handler_slots(banks);
+    container
+        .iter()
+        .skip(base)
+        .take(handler_slots(banks))
+        .map(|slot| slot.as_ref().map(|stack| stack.item.clone()))
+        .collect()
+}
+
+/// The stacks of the lower (storage) handler, one option per slot.
+pub fn storage_half_of(container: &[Option<SlotStack>], banks: u8) -> Vec<Option<SlotStack>> {
+    container
+        .iter()
+        .take(handler_slots(banks))
+        .cloned()
+        .collect()
+}
+
 /// Upstream `UVVestCapability.matchFilter`: vests never match; no filters matches everything;
 /// otherwise a stack matches when any filter names the same item id.
 pub fn matches_filter(filters: &[Option<String>], item: &str) -> bool {
@@ -141,39 +188,243 @@ pub fn restock_plan(
     moves
 }
 
-/// Plan `saveHotbar`: the nine `(slot, stack)` writes that copy the hotbar into `bank`.
-/// `None` for a bank above the vest's tier.
+/// Plan `saveHotbar`: the nine `(slot, stack)` writes that copy the hotbar into the
+/// **filter handler's** `bank`. `None` for a bank above the vest's tier.
 pub fn save_plan(
     hotbar: &[Option<SlotStack>],
     bank: u8,
     banks: u8,
 ) -> Option<Vec<(usize, Option<SlotStack>)>> {
-    let (start, _) = bank_range(bank, banks)?;
-    Some(
-        (0..HOTBAR_SLOTS)
-            .map(|i| (start + i, hotbar.get(i).cloned().flatten()))
-            .collect(),
-    )
+    (0..HOTBAR_SLOTS)
+        .map(|i| filter_slot(bank, i, banks).map(|slot| (slot, hotbar.get(i).cloned().flatten())))
+        .collect()
 }
 
-/// Plan `loadHotbar`: the nine stacks to put in the hotbar and the previous hotbar stacks that
-/// must be returned to the inventory (anything non-empty).
+/// Hotbar slots whose stack `save` must remove. Upstream writes the hotbar into a
+/// *separate filter handler* as match-only templates, so the source stacks stay.
+/// Since 0.1.3 this port has that second handler too: templates cannot be withdrawn,
+/// so `save` is a non-destructive write again. Kept as a named, tested rule so the
+/// 0.1.2 conserving-move workaround cannot be reinstated by accident.
+pub fn save_source_slots(_hotbar: &[Option<SlotStack>]) -> Vec<usize> {
+    Vec::new()
+}
+
+/// How many units of `item` a main inventory (`slots`, one entry per inventory slot,
+/// `None` for empty) can still receive: the headroom of stacks already holding that
+/// item plus one full stack per empty slot. Item-id based, like every rule here —
+/// the pure layer carries no components, so `Support` treats a component-differing
+/// stack as the same item for capacity purposes.
+#[must_use]
+pub fn receive_capacity(slots: &[Option<SlotStack>], item: &str) -> u32 {
+    slots
+        .iter()
+        .map(|slot| match slot {
+            None => MAX_STACK,
+            Some(held) if held.item == item => MAX_STACK.saturating_sub(held.count),
+            Some(_) => 0,
+        })
+        .sum()
+}
+
+/// Whether a main inventory can receive every stack in `incoming` whole, simulated
+/// sequentially against a virtual copy (later stacks compete for the room earlier
+/// ones consumed). This is the all-or-nothing gate for `take` and `load`: a transfer
+/// whose destination fills mid-way is refused *before* anything is extracted, so the
+/// source keeps the whole stack instead of stranding a partial delivery.
+#[must_use]
+pub fn can_receive(slots: &[Option<SlotStack>], incoming: &[SlotStack]) -> bool {
+    let mut virtual_slots: Vec<Option<SlotStack>> = slots.to_vec();
+    for stack in incoming {
+        let mut remaining = stack.count;
+        for held in virtual_slots.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(held) = held
+                && held.item == stack.item
+                && held.count < MAX_STACK
+            {
+                let take = remaining.min(MAX_STACK - held.count);
+                held.count += take;
+                remaining -= take;
+            }
+        }
+        for held in virtual_slots.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if held.is_none() {
+                let take = remaining.min(MAX_STACK);
+                *held = Some(SlotStack::new(&stack.item, take));
+                remaining -= take;
+            }
+        }
+        if remaining > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// One hotbar stack that `load` banks into the vest before it fills the hotbar (upstream's
+/// hotbar-first pass: what you already carry is stored, then the template pulls it back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotbarToStorage {
+    pub hotbar_slot: usize,
+    pub storage_slot: usize,
+    pub count: u32,
+}
+
+/// One storage slot `load` draws from, and how much of it the template names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageDraw {
+    pub storage_slot: usize,
+    pub count: u32,
+}
+
+/// The whole decision of `loadHotbar`: what to bank, what to draw, what the hotbar must look
+/// like afterwards, and the old stacks that go back to the inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadPlan {
+    /// Applied first: matching hotbar stacks move into storage, freeing their slots.
+    pub into_storage: Vec<HotbarToStorage>,
+    /// Applied second: the template counts, drawn out of storage.
+    pub draws: Vec<StorageDraw>,
+    /// Applied last: the hotbar exactly as it must look (one entry per hotbar slot).
+    pub hotbar_after: Vec<Option<SlotStack>>,
+    /// Old hotbar stacks that no template names, returned to the inventory.
+    pub overflow: Vec<SlotStack>,
+}
+
+/// Whether a bank's template set names `item`, i.e. whether `load` banks or pulls it.
+///
+/// Deliberately **not** [`matches_filter`]: an empty filter set matches everything for
+/// `restock`, but an empty template bank must load nothing and bank nothing — using the
+/// restock rule here would empty the hotbar into storage on every `load` of a blank bank.
+pub fn template_names(templates: &[Option<SlotStack>], item: &str) -> bool {
+    if is_vest(item) {
+        return false;
+    }
+    templates
+        .iter()
+        .flatten()
+        .any(|template| template.item == item)
+}
+
+/// Plan `loadHotbar` (upstream `UVVestCapability.loadHotbar`): the bank's **template** set
+/// decides the hotbar, not the bank's storage.
+///
+/// Three passes, in upstream's order:
+/// 1. a hotbar stack the templates name is banked into storage first (so it is not lost and
+///    the template can pull it straight back);
+/// 2. each template draws its count out of storage, filling the template's own hotbar slot;
+/// 3. whatever the hotbar still holds that no template named goes back as overflow.
+///
+/// `insurance` is the count a template records (upstream stores the banked hotbar count), and
+/// `current_hotbar` is the hotbar before the load, indices 0..9. `None` for a bank the tier
+/// does not have.
 pub fn load_plan(
     bank: u8,
     banks: u8,
-    vest_slots: &[Option<SlotStack>],
+    storage: &[Option<SlotStack>],
+    templates: &[Option<SlotStack>],
     current_hotbar: &[Option<SlotStack>],
-) -> Option<(Vec<Option<SlotStack>>, Vec<SlotStack>)> {
-    let (start, _) = bank_range(bank, banks)?;
-    let loaded: Vec<Option<SlotStack>> = (0..HOTBAR_SLOTS)
-        .map(|i| vest_slots.get(start + i).cloned().flatten())
+) -> Option<LoadPlan> {
+    let (bank_start, bank_end) = bank_range(bank, banks)?;
+    let template_slots: Vec<Option<SlotStack>> = (0..HOTBAR_SLOTS)
+        .map(|i| templates.get(i).cloned().flatten())
         .collect();
-    let overflow: Vec<SlotStack> = current_hotbar
-        .iter()
-        .take(HOTBAR_SLOTS)
-        .filter_map(|stack| stack.clone())
+    // Snapshot before any pass rewrites it: pass 3 hands these back as overflow, and pass 1
+    // clears a slot it has banked, so the live vector cannot answer "what did the player hold".
+    let before: Vec<Option<SlotStack>> = (0..HOTBAR_SLOTS)
+        .map(|i| current_hotbar.get(i).cloned().flatten())
         .collect();
-    Some((loaded, overflow))
+    let mut hotbar: Vec<Option<SlotStack>> = before.clone();
+
+    let mut virtual_storage: Vec<Option<SlotStack>> = storage.to_vec();
+    let mut into_storage = Vec::new();
+    let mut overflow = Vec::new();
+
+    // Pass 1: bank a matching hotbar stack into a storage slot of this bank.
+    for (hotbar_slot, stack) in hotbar.iter_mut().enumerate() {
+        let Some(held) = stack.clone() else { continue };
+        if !template_names(&template_slots, &held.item) {
+            continue;
+        }
+        let free = (bank_start..bank_end).find(|slot| virtual_storage[*slot].is_none());
+        let Some(storage_slot) = free else {
+            // No room in this bank: the stack cannot be banked, so it is not pulled back
+            // either. It stays where it is and is not overflow (the template named it).
+            continue;
+        };
+        let count = held.count;
+        virtual_storage[storage_slot] = Some(held);
+        into_storage.push(HotbarToStorage {
+            hotbar_slot,
+            storage_slot,
+            count,
+        });
+        *stack = None;
+    }
+
+    // Pass 2: each template pulls its count, filling its own hotbar slot.
+    let mut draws: Vec<StorageDraw> = Vec::new();
+    for (hotbar_slot, template) in template_slots.iter().enumerate() {
+        let Some(wanted) = template.as_ref() else {
+            continue;
+        };
+        let mut remaining = wanted.count;
+        // Upstream pulls the template's count out of the vest's storage wherever it is stored,
+        // not only out of the bank being loaded: `save` writes templates for one bank while the
+        // items may sit in another bank's storage.
+        for (storage_slot, held) in virtual_storage.iter_mut().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let Some(here) = held.clone() else {
+                continue;
+            };
+            if here.item != wanted.item {
+                continue;
+            }
+            let take = remaining.min(here.count);
+            let left = here.count - take;
+            *held = (left > 0).then(|| SlotStack::new(&here.item, left));
+            remaining -= take;
+            match draws
+                .iter_mut()
+                .find(|draw| draw.storage_slot == storage_slot)
+            {
+                Some(draw) => draw.count += take,
+                None => draws.push(StorageDraw {
+                    storage_slot,
+                    count: take,
+                }),
+            }
+            let filled = hotbar[hotbar_slot].as_ref().map_or(0, |held| held.count);
+            hotbar[hotbar_slot] = Some(SlotStack::new(
+                &wanted.item,
+                (filled + take).min(wanted.count).min(MAX_STACK),
+            ));
+        }
+    }
+
+    // Pass 3: what no template named leaves the hotbar as overflow, read from the **pre-load**
+    // hotbar — pass 2 already rewrote the slots, so reading `hotbar` here would lose the old
+    // stacks instead of returning them.
+    for held in before.iter().flatten() {
+        if template_names(&template_slots, &held.item) {
+            continue;
+        }
+        overflow.push(held.clone());
+    }
+
+    Some(LoadPlan {
+        into_storage,
+        draws,
+        hotbar_after: hotbar,
+        overflow,
+    })
 }
 
 /// The container slot `swap` targets: an explicit slot in range, or the first empty slot when
@@ -277,23 +528,163 @@ mod tests {
         ];
         let got = save_plan(&hotbar, 2, 3).unwrap();
         assert_eq!(got.len(), 9);
-        assert_eq!(got[0], (9, stack("minecraft:stone", 3)));
-        assert_eq!(got[1], (10, None));
-        assert_eq!(got[2], (11, stack("minecraft:dirt", 2)));
+        // Three banks => 27 storage slots first; bank 2's templates start at 27 + 9.
+        assert_eq!(got[0], (36, stack("minecraft:stone", 3)));
+        assert_eq!(got[1], (37, None));
+        assert_eq!(got[2], (38, stack("minecraft:dirt", 2)));
         assert_eq!(save_plan(&hotbar, 4, 3), None);
         assert_eq!(save_plan(&hotbar, 0, 3), None);
     }
 
     #[test]
+    fn save_leaves_every_hotbar_slot_intact() {
+        let hotbar = [
+            stack("minecraft:diamond", 12),
+            stack(VEST_IDS[0], 1),
+            None,
+            stack("minecraft:dirt", 3),
+        ];
+        assert!(save_source_slots(&hotbar).is_empty());
+    }
+
+    #[test]
     fn load_reads_the_bank_and_returns_the_old_hotbar_as_overflow() {
-        let mut vest = vec![None; 27];
-        vest[18] = stack("minecraft:stone", 5);
+        let mut storage = vec![None; 27];
+        storage[18] = stack("minecraft:stone", 5);
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:stone", 5);
         let current = [stack("minecraft:dirt", 2), None];
-        let (new_hotbar, overflow) = load_plan(3, 3, &vest, &current).unwrap();
-        assert_eq!(new_hotbar[0], stack("minecraft:stone", 5));
-        assert_eq!(new_hotbar[1], None);
-        assert_eq!(overflow, vec![SlotStack::new("minecraft:dirt", 2)]);
-        assert_eq!(load_plan(4, 3, &vest, &current), None);
+        let plan = load_plan(3, 3, &storage, &templates, &current).unwrap();
+        assert_eq!(plan.hotbar_after[0], stack("minecraft:stone", 5));
+        assert_eq!(plan.hotbar_after[1], None);
+        assert_eq!(plan.overflow, vec![SlotStack::new("minecraft:dirt", 2)]);
+        assert_eq!(load_plan(4, 3, &storage, &templates, &current), None);
+    }
+
+    // --- 0.1.5: `load` follows the bank's template set, not the bank's storage ---
+
+    /// An empty template set loads nothing: `template_names` must not inherit `restock`'s
+    /// "an empty filter set matches everything", or `load` of a blank bank would empty the
+    /// whole hotbar into storage.
+    #[test]
+    fn an_empty_template_set_names_nothing() {
+        assert!(!template_names(&[], "minecraft:stone"));
+        assert!(!template_names(&[None, None], "minecraft:stone"));
+        assert!(template_names(
+            &[None, stack("minecraft:stone", 3)],
+            "minecraft:stone"
+        ));
+        assert!(!template_names(&[stack(VEST_IDS[0], 1)], VEST_IDS[0]));
+    }
+
+    /// The gap-8 case: a leather vest whose bank-1 template names dirt, with seven dirt in
+    /// **storage bank 2** and seven stone in the hotbar. `load 1` must put seven dirt in the
+    /// hotbar (a template-driven pull from storage across banks) and return the stone as
+    /// overflow. The pre-0.1.5 rule read bank 1's own storage, which is empty.
+    #[test]
+    fn load_pulls_the_template_count_out_of_storage_across_banks() {
+        let mut storage = vec![None; 18];
+        storage[9] = stack("minecraft:dirt", 7);
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:dirt", 7);
+        let current = [stack("minecraft:stone", 7)];
+        let plan = load_plan(1, 2, &storage, &templates, &current).unwrap();
+        assert_eq!(plan.hotbar_after[0], stack("minecraft:dirt", 7));
+        assert_eq!(plan.hotbar_after[1], None);
+        assert_eq!(
+            plan.overflow,
+            vec![SlotStack::new("minecraft:stone", 7)],
+            "storage holds no stone, so the old hotbar stone cannot be banked and must be returned"
+        );
+    }
+
+    /// A hotbar stack the template names is banked **first**, then pulled back — upstream's
+    /// hotbar-first pass. The net hotbar keeps the stack and the count is conserved.
+    #[test]
+    fn load_banks_a_matching_hotbar_stack_before_it_pulls() {
+        let storage = vec![None; 9];
+        let mut templates = vec![None; 9];
+        templates[2] = stack("minecraft:dirt", 5);
+        let current = [stack("minecraft:dirt", 5)];
+        let plan = load_plan(1, 1, &storage, &templates, &current).unwrap();
+        assert_eq!(
+            plan.into_storage,
+            vec![HotbarToStorage {
+                hotbar_slot: 0,
+                storage_slot: 0,
+                count: 5,
+            }],
+            "the matching hotbar stack is banked into the bank's first free storage slot"
+        );
+        assert_eq!(
+            plan.draws,
+            vec![StorageDraw {
+                storage_slot: 0,
+                count: 5,
+            }],
+            "the template then draws that banked count back out"
+        );
+        assert_eq!(plan.hotbar_after[2], stack("minecraft:dirt", 5));
+        assert_eq!(plan.hotbar_after[0], None);
+        assert!(
+            plan.overflow.is_empty(),
+            "the template named it, so it is not overflow"
+        );
+    }
+
+    /// A template part-filled by storage draws what is there and no more; the rest of the
+    /// hotbar it occupied stays empty rather than borrowing another item.
+    #[test]
+    fn load_draws_only_what_storage_holds_of_the_template_item() {
+        let mut storage = vec![None; 9];
+        storage[3] = stack("minecraft:dirt", 2);
+        storage[4] = stack("minecraft:stone", 9);
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:dirt", 7);
+        let plan = load_plan(1, 1, &storage, &templates, &[]).unwrap();
+        assert_eq!(plan.hotbar_after[0], stack("minecraft:dirt", 2));
+        assert_eq!(
+            plan.draws,
+            vec![StorageDraw {
+                storage_slot: 3,
+                count: 2,
+            }]
+        );
+    }
+
+    /// Template positions decide the hotbar positions: slot 4's template lands in hotbar slot 4
+    /// even when storage holds that item in an earlier slot.
+    #[test]
+    fn load_places_each_template_in_its_own_hotbar_slot() {
+        let mut storage = vec![None; 9];
+        storage[0] = stack("minecraft:dirt", 4);
+        let mut templates = vec![None; 9];
+        templates[4] = stack("minecraft:dirt", 4);
+        let plan = load_plan(1, 1, &storage, &templates, &[]).unwrap();
+        assert_eq!(plan.hotbar_after[4], stack("minecraft:dirt", 4));
+        assert_eq!(plan.hotbar_after[0], None);
+    }
+
+    /// Bank 5 of a netherite vest is still its own window: its templates are the nine slots
+    /// `filter_slot(5, ..)` names (81..90 in the container, `bank_range`-relative here) and its
+    /// storage is 36..45. The caller slices the bank's template window, as `support::load` does
+    /// with `filter_ids_of`, so `load_plan` sees nine templates whichever bank is asked for.
+    #[test]
+    fn load_of_bank_five_reads_its_own_template_and_storage_windows() {
+        let mut storage = vec![None; 45];
+        storage[40] = stack("minecraft:dirt", 3);
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:dirt", 3);
+        let plan = load_plan(5, 5, &storage, &templates, &[]).unwrap();
+        assert_eq!(plan.hotbar_after[0], stack("minecraft:dirt", 3));
+        assert_eq!(
+            plan.draws,
+            vec![StorageDraw {
+                storage_slot: 40,
+                count: 3,
+            }]
+        );
+        assert_eq!(load_plan(6, 5, &storage, &templates, &[]), None);
     }
 
     #[test]
@@ -307,5 +698,245 @@ mod tests {
         assert_eq!(swap_index(None, &storage), Some(1));
         assert_eq!(swap_index(Some(3), &storage), None);
         assert_eq!(swap_index(None, &[stack("minecraft:stone", 1)]), None);
+    }
+
+    // --- 0.1.3: two handlers (filters + storage) on the same vest item ---
+
+    #[test]
+    fn each_tier_registers_two_handlers_worth_of_slots() {
+        for (id, banks) in VEST_IDS.iter().zip(BANKS.iter()) {
+            assert_eq!(
+                container_slot_count(id),
+                Some(u32::from(*banks) * HOTBAR_SLOTS as u32 * 2),
+                "tier {id} must register a storage and a filter handler"
+            );
+        }
+        assert_eq!(container_slot_count("minecraft:stone"), None);
+    }
+
+    #[test]
+    fn filter_and_storage_handlers_are_disjoint_with_storage_first() {
+        // One bank: storage slots 0..9, filter templates 9..18.
+        assert_eq!(storage_slot(1, 0, 1), Some(0));
+        assert_eq!(storage_slot(1, 8, 1), Some(8));
+        assert_eq!(filter_slot(1, 0, 1), Some(9));
+        assert_eq!(filter_slot(1, 8, 1), Some(17));
+        // Bank 2 of 3: storage 9..18, filters 36..45.
+        assert_eq!(storage_slot(2, 0, 3), Some(9));
+        assert_eq!(filter_slot(2, 0, 3), Some(36));
+        assert_eq!(filter_slot(3, 8, 3), Some(53));
+        assert_eq!(filter_slot(0, 0, 3), None);
+        assert_eq!(filter_slot(4, 0, 3), None);
+    }
+
+    #[test]
+    fn save_writes_templates_to_the_filter_half_and_consumes_no_hotbar_slot() {
+        let hotbar = [stack("minecraft:dirt", 4), None, None];
+        let writes = save_plan(&hotbar, 1, 1).unwrap();
+        assert_eq!(writes[0], (9, stack("minecraft:dirt", 4)));
+        assert!(save_source_slots(&hotbar).is_empty());
+    }
+
+    #[test]
+    fn filter_ids_are_read_from_the_filter_handler_only() {
+        let mut container = vec![None; 18];
+        container[0] = stack("minecraft:stone", 5);
+        container[9] = stack("minecraft:dirt", 2);
+        assert_eq!(
+            filter_ids_of(&container, 1)[0],
+            Some("minecraft:dirt".to_owned())
+        );
+        assert_eq!(filter_ids_of(&container, 1)[1], None);
+        let storage = storage_half_of(&container, 1);
+        assert_eq!(storage.len(), 9, "only the lower handler is storage");
+        assert_eq!(storage[0], stack("minecraft:stone", 5));
+        assert_eq!(storage[1], None);
+    }
+
+    /// The higher tiers are the artefact's headline content: `maxBanks` 1..5 gives 9/18/27/36/45
+    /// slots in each handler. Bank 5 of a netherite vest is storage 36..45 and filter 81..90 —
+    /// the upper half starts at `banks * 9`, so a bank-5 template is not in bank 1's window.
+    #[test]
+    fn bank_five_maps_to_its_own_storage_and_filter_offsets() {
+        let netherite = VEST_IDS[4];
+        assert_eq!(container_slot_count(netherite), Some(90));
+        assert_eq!(storage_slot(5, 0, 5), Some(36));
+        assert_eq!(storage_slot(5, 8, 5), Some(44));
+        assert_eq!(filter_slot(5, 0, 5), Some(81));
+        assert_eq!(filter_slot(5, 8, 5), Some(89));
+        // `save 5` writes templates into that upper window, not bank 1's.
+        let hotbar = [stack("minecraft:dirt", 2), None, None];
+        let writes = save_plan(&hotbar, 5, 5).unwrap();
+        assert_eq!(writes[0], (81, stack("minecraft:dirt", 2)));
+        assert_eq!(writes[8], (89, None));
+        // `filter_ids_of` reads the same window, so the bank-5 template is a restock filter.
+        let mut container = vec![None; 90];
+        container[36] = stack("minecraft:stone", 7);
+        container[81] = stack("minecraft:dirt", 2);
+        let filters = filter_ids_of(&container, 5);
+        assert_eq!(filters[36], Some("minecraft:dirt".to_owned()));
+        assert_eq!(storage_half_of(&container, 5).len(), 45);
+        assert_eq!(
+            storage_half_of(&container, 5)[36],
+            stack("minecraft:stone", 7)
+        );
+    }
+
+    // --- 0.1.6: atomic transfers (#1880 item 5) — receiving capacity is a pure rule ---
+
+    /// A full main inventory (36 slots) offers a new item no room at all, so a `take`
+    /// must be refused before anything is extracted: extracting first and giving second
+    /// would strand the extracted stack on the ground or lose it.
+    #[test]
+    fn a_full_inventory_cannot_receive_the_take_count() {
+        let full: Vec<Option<SlotStack>> = (0..36)
+            .map(|_| stack("minecraft:stone", MAX_STACK))
+            .collect();
+        assert_eq!(receive_capacity(&full, "minecraft:dirt"), 0);
+        assert!(
+            !can_receive(&full, &[SlotStack::new("minecraft:dirt", 7)]),
+            "7 dirt cannot be received by a full inventory"
+        );
+        assert!(can_receive(&full, &[]), "receiving nothing always fits");
+    }
+
+    /// Capacity is matching-stack headroom plus empty slots at `MAX_STACK` each; a
+    /// destination that fills mid-transfer receives only part, so the all-or-nothing
+    /// check must refuse the whole count rather than deliver a partial stack.
+    #[test]
+    fn receive_capacity_counts_matching_headroom_and_empty_slots() {
+        let mut slots: Vec<Option<SlotStack>> = (0..36)
+            .map(|_| stack("minecraft:stone", MAX_STACK))
+            .collect();
+        slots[0] = stack("minecraft:dirt", 60);
+        assert_eq!(receive_capacity(&slots, "minecraft:dirt"), 4);
+        assert!(
+            !can_receive(&slots, &[SlotStack::new("minecraft:dirt", 7)]),
+            "headroom 4 cannot receive a take of 7 whole"
+        );
+        assert!(
+            can_receive(&slots, &[SlotStack::new("minecraft:dirt", 4)]),
+            "headroom 4 receives exactly 4"
+        );
+        slots[1] = None;
+        assert_eq!(receive_capacity(&slots, "minecraft:dirt"), 4 + MAX_STACK);
+        assert!(
+            can_receive(&slots, &[SlotStack::new("minecraft:dirt", 7)]),
+            "one empty slot makes room for the whole take"
+        );
+    }
+
+    /// Sequential receives compete for the same headroom: two stacks that each fit
+    /// alone need not fit together, and `load`'s overflow check must account for all.
+    #[test]
+    fn can_receive_simulates_sequential_stacks() {
+        let mut slots: Vec<Option<SlotStack>> = vec![None; 36];
+        slots[0] = stack("minecraft:dirt", 60);
+        for slot in slots.iter_mut().skip(1) {
+            *slot = stack("minecraft:stone", MAX_STACK);
+        }
+        // Only 4 dirt headroom exists: dirt 4 fits, then a second dirt stack does not.
+        assert!(can_receive(&slots, &[SlotStack::new("minecraft:dirt", 4)]));
+        assert!(
+            !can_receive(
+                &slots,
+                &[
+                    SlotStack::new("minecraft:dirt", 4),
+                    SlotStack::new("minecraft:dirt", 1),
+                ]
+            ),
+            "the second stack needs the headroom the first one consumed"
+        );
+        assert!(
+            !can_receive(&slots, &[SlotStack::new("minecraft:dirt", 65)]),
+            "65 dirt needs a second empty slot, and there is none"
+        );
+    }
+
+    /// Save conservation (#1880): writing the hotbar templates must not change the
+    /// withdrawable storage half at all — templates live in the filter half, disjoint
+    /// from storage, so `take` after `save` can never mint a copy.
+    #[test]
+    fn save_templates_leave_withdrawable_storage_unchanged() {
+        let mut container: Vec<Option<SlotStack>> = vec![None; 18];
+        container[0] = stack("minecraft:stone", 32);
+        let storage_before = storage_half_of(&container, 1);
+        let hotbar = [
+            stack("minecraft:diamond", 12),
+            None,
+            stack("minecraft:dirt", 3),
+        ];
+        let writes = save_plan(&hotbar, 1, 1).unwrap();
+        for (slot, stack) in writes {
+            container[slot] = stack;
+        }
+        assert_eq!(
+            storage_half_of(&container, 1),
+            storage_before,
+            "save wrote into the filter half only; withdrawable storage is unchanged"
+        );
+        let filters = filter_ids_of(&container, 1);
+        assert_eq!(filters[0], Some("minecraft:diamond".to_owned()));
+        assert_eq!(filters[1], None);
+        assert_eq!(filters[2], Some("minecraft:dirt".to_owned()));
+        let withdrawable: u32 = storage_half_of(&container, 1)
+            .iter()
+            .flatten()
+            .map(|stack| stack.count)
+            .sum();
+        assert_eq!(
+            withdrawable, 32,
+            "only the pre-stored stone is withdrawable"
+        );
+    }
+
+    /// `load` must refuse before writing anything when its overflow cannot fit the
+    /// post-load inventory: the plan's hotbar replaces slots 0..9, so the room for the
+    /// returned old stacks is what remains after that replacement.
+    #[test]
+    fn load_overflow_must_fit_the_post_load_inventory() {
+        let mut storage = vec![None; 9];
+        storage[0] = stack("minecraft:dirt", 7);
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:dirt", 7);
+        let current = [stack("minecraft:stone", 7)];
+        let plan = load_plan(1, 1, &storage, &templates, &current).unwrap();
+        assert_eq!(plan.overflow, vec![SlotStack::new("minecraft:stone", 7)]);
+        // Post-load main inventory: the planned hotbar (dirt 7 in slot 0, the other
+        // eight hotbar slots filled with full stone stacks) and 27 more full stone
+        // slots. The stone overflow finds no headroom and no empty slot, so it does
+        // not fit.
+        assert_eq!(plan.hotbar_after[0], stack("minecraft:dirt", 7));
+        let mut post: Vec<Option<SlotStack>> = (0..36)
+            .map(|_| stack("minecraft:stone", MAX_STACK))
+            .collect();
+        post[0] = stack("minecraft:dirt", 7);
+        assert!(
+            !can_receive(&post, &plan.overflow),
+            "a full post-load inventory cannot receive the overflow, so load must refuse whole"
+        );
+        post[9] = None;
+        assert!(
+            can_receive(&post, &plan.overflow),
+            "one empty post-load slot receives the overflow whole"
+        );
+    }
+
+    #[test]
+    fn restock_matches_the_filter_set_independently_of_what_is_stored() {
+        let inv = [
+            (0, SlotStack::new("minecraft:dirt", 3)),
+            (1, SlotStack::new("minecraft:stone", 4)),
+        ];
+        let filters = [Some("minecraft:dirt".to_owned())];
+        let storage = [stack("minecraft:stone", 1), None];
+        assert_eq!(
+            restock_plan(&inv, &filters, &storage),
+            vec![Move {
+                inv_slot: 0,
+                vest_slot: 1,
+                count: 3,
+            }]
+        );
     }
 }

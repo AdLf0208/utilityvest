@@ -38,8 +38,12 @@ which travels in the package (`src/`, `tools/gen_content.py`, `LICENSE`).
   `loadHotbar(player, bank)`: items in the hotbar that match the filters go into storage (with
   overflow), the rest return to the inventory; the hotbar is cleared and rebuilt from the
   bank's filter templates, pulling the named counts out of storage.
-- `swap(tool, idx)`: swaps the held stack with storage slot `idx`, or the first empty slot when
-  `idx == -1` (the radial quick-select).
+- `swap(tool, idx)` (`UVVestCapability.swap`): swaps the **held stack** with storage slot `idx`,
+  or with the **first empty slot** when `idx == -1` (the radial quick-select). Both directions
+  move whole stacks: the tool the player was holding ends up in the container slot, and whatever
+  that slot held ends up in the main hand. An empty source slot leaves the hand empty. The vest
+  is found via `UVVestReference.findFirstAccessible` (main hand, off hand, then Curios slots), so
+  it need not be in the hand for the swap to run.
 - `collectItems(player)` (restock): every main-inventory/offhand stack matching the filters is
   inserted into storage (same-item slots first, then empty, capped at 64).
 - `UVVestReference.findFirstAccessible` checks the **main hand, off hand, then Curios slots** —
@@ -57,7 +61,29 @@ which travels in the package (`src/`, `tools/gen_content.py`, `LICENSE`).
   hooks are client-side listen notifications; the dispatcher is the fail-capable server path.
 - **Custom `upgrade` recipe serializer** -> plain shaped recipes with concrete vanilla
   ingredients; the vest's `VEST_ID`/contents are not copied on upgrade (recorded deviation).
-- **Two item containers (filters + storage)** -> one item container per tier, with the saved bank
-  slots doubling as the filter set for restock.
+- **Two item containers (filters + storage)** -> one registered item container per tier whose
+  slots are split into two disjoint halves (storage lower, filter templates upper). The pin's
+  `item_container_slots` helper returns the first provider's slot count, so two registrations
+  cannot express two native handlers; the two halves are the faithful shape at this pin. Since
+  0.1.3 `save` writes match-only templates into the filter half (hotbar intact) and `restock`
+  matches that set; `take`/`store`/`swap`/`load` address storage only, so no copy can be minted.
 - Curios tag, `last_open_row`, `vest_id` components and client config are not carried; the
   complete-source obligation is met by shipping `src/` and the generator in the package.
+- **`swap` (0.1.1):** routed through `/utilityvest swap <slot>` because the key hooks are
+  client-listen-only. The vest is read from the vanilla body equipment slot 41 first, then the
+  held stack. At the pin `ItemPlace::exchange` *consumes* the stack it displaces (vanilla
+  `createFilledResult`), so a true two-way swap extracts the stored stack, writes it into the
+  selected hotbar slot, then inserts the held stack into the vacated `ItemPlace::Nested` slot,
+  in one transaction. `runtime::swap_index` already had a passing TDD test in 0.1.0; 0.1.1 wires
+  it into the glue. No GUI is invented.
+- **Pin trap found in game:** `PlayerRef::inventory_slots` numbers the body slot **41**, but
+  `ItemPlace::PlayerSlot` uses **0..36** for main, **100..103** for armour and **-106** for offhand —
+  it has no body slot. Reading the worn vest through `ItemPlace::PlayerSlot { slot: 41 }` therefore
+  returns `None` (`hold a vest` from `/utilityvest swap 0`, proved in the first 0.1.1 e2e). The port
+  anchors the worn vest in a free main slot for the swap, then restores it to body slot 41; both
+  writes use the already-proven `set_inventory_slot` surface.
+- **Second game-found defect:** moving the worn vest back to body 41 from the stack cloned
+  *before* the swap overwrote the mutated item container component — the hand got the old stone,
+  but `take 0` found stone (not the pickaxe) in the vest (`FAIL: vest slot 0 did not hold the
+  pickaxe`). The restore now reads the current stack back from the anchor slot with
+  `inventory_slots` and writes that to body 41. Both halves of the swap are then visible in game.

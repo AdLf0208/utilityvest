@@ -1,11 +1,15 @@
 # Utility Vest for Horizon — one flat SDK package (mod API 0.2).
 #
-# The first slice carries the five wearable vest tiers (leather, iron, gold, diamond, netherite)
+# This package carries the five wearable vest tiers (leather, iron, gold, diamond, netherite)
 # with their models, textures, lang, five shaped recipes, advancements and the `utility_vest`
-# item tag. The native half registers each tier's item container (1..5 banks of nine slots) and
-# exposes the vest's server actions as `/utilityvest ...` commands: `wear`/`remove` move it into
-# and out of the vanilla body equipment slot, `store`/`take` move items through its container,
-# and `save`/`load`/`restock` port the upstream hotbar and restock behaviours.
+# item tag. The native half registers each tier's item container with two handlers (filters
+# then storage, 1..5 banks of nine slots each) and exposes the vest's server actions as
+# `/utilityvest ...` commands: `wear`/`remove` move it into and out of the vanilla body
+# equipment slot, `store`/`take` move items through its storage handler, `save` writes
+# match-only templates into the separate filter handler (so the hotbar stays intact and
+# `take` cannot mint a copy), `load` restores stored stacks, `restock` matches inventory
+# against the filter handler, and `swap` ports the quick-select: the held tool goes into a
+# storage slot and that slot's stack comes to the hand.
 #
 # Upstream's Curios body slot, keybinds, radial menu, filter menu and the custom `upgrade` recipe
 # serializer are not expressible at this pin; the deviations are recorded in notes.md.
@@ -15,8 +19,8 @@
 # package. Credit: Satherov <https://github.com/Satherov/Utility-Vest>.
 id = "utilityvest"
 name = "Utility Vest"
-version = "0.1.0"
-description = """Utility Vest for Horizon: five wearable vest tiers whose nine-slot banks act as a portable item container, with hotbar save/load, tool swap-style storage and restock. Slice 1 carries the five items, their recipes and tags, registers their item containers, and exposes the wear/store/take/save/load/restock actions through `/utilityvest` commands (upstream's keybinds are client-only at this pin)."""
+version = "0.1.6"
+description = """Utility Vest for Horizon: five wearable vest tiers with separate filter and storage handlers, hotbar save/load, tool quick-select swap and restock. It carries the five items, their recipes and tags, registers both item-container halves, and exposes the wear/store/take/save/load/restock/swap actions through `/utilityvest` commands (upstream's keybinds are client-only at this pin). `save` writes match-only templates into the filter handler and leaves the hotbar intact; `take` reads only storage, so no copy can be minted. Every transfer is acting-player-scoped and atomic: the vest acted on must sit in the acting player's own inventory, and a transfer whose destination cannot receive the whole count is refused before anything moves. Multiplayer warning: the vest carries its contents on the item stack and its commands stay at permission level 0 as personal convenience, not secure shared storage; restrict those commands at the proxy if your server needs to."""
 authors = ["Satherov", "AdLf0208"]
 api = "0.2"
 side = "both"
@@ -24,5 +28,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

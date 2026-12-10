@@ -16,7 +16,7 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the five vest items' nine-slot-bank containers.
+    /// Declare the five vest items' filter + storage handlers.
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         support::declare(r);
     }

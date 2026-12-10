@@ -1,26 +1,42 @@
 # Utility Vest for Horizon
 
 A port of Satherov's [Utility Vest](https://github.com/Satherov/Utility-Vest) (LGPL-3.0-only)
-for Horizon (Minecraft Java 26.3, mod API 0.2). Five wearable vest tiers act as portable
-nine-slot-bank item containers, with hotbar save/load and restock.
+for Horizon (Minecraft Java 26.3, mod API 0.2). Five wearable vest tiers carry separate filter
+and storage handlers, with hotbar save/load, quick-select swap and restock.
 
-This is slice 1 (`0.1.0`). See `notes.md` for coverage, evidence and the recorded gaps.
+This is version `0.1.4` (the carried content is unchanged; `0.1.1` added the `swap` quick-select,
+`0.1.2` closed the item-duplication defect reported on #1880, `0.1.3` restores upstream's
+two-handler data shape, and `0.1.4` adds the bank-5 offset assertion and its in-game proof). See
+`notes.md` for coverage, evidence and the recorded gaps.
+
+**Multiplayer warning:** the vest carries its contents on the item stack and every `/utilityvest`
+action is executable by any player at permission level 0 with no server-side permission check;
+treat it as personal convenience, not secure shared storage, and restrict those commands at the
+proxy if your server needs to.
 
 ## What is in the package
 
 - `utilityvest:{leather,iron,gold,diamond,netherite}_utility_vest` — items, models, textures,
   five shaped recipes, five advancements, three lang files and the `utility_vest` tag.
-- Five item containers (9/18/27/36/45 slots), registered from the pure tier rules in
-  `src/runtime.rs`.
-- `/utilityvest wear|remove|store <slot>|take <slot>|save <bank>|load <bank>|restock` — the
-  server-side actions. Upstream's keybinds are client-side listen hooks at this pin, so the
-  dispatcher is the testable route.
+- Five item containers with **two handlers each** — a storage half and a filter-template half
+  (9/18/27/36/45 slots apiece), registered from the pure tier rules in `src/runtime.rs`. The
+  netherite vest's bank 5 is storage slots 36..45 and filter templates 81..90; both windows are
+  asserted by a unit test and proven in game (`tools/e2e-tier.sh`: `take 44` returns a parsed
+  count, `take 45` is refused with `slot 45 out of range (0..45)`).
+- `/utilityvest wear|remove|store <slot>|take <slot>|save <bank>|load <bank>|restock|swap <slot>`
+  — the server-side actions. `swap` exchanges the held tool with a storage slot (`-1` picks the
+  first empty one), reading a worn vest from the body equipment slot first. `save` writes
+  match-only templates into the filter half and leaves the hotbar intact; `restock` matches
+  against those templates and `take`/`store`/`swap` only touch storage, so no copy can be minted.
+  Upstream's keybinds are client-side listen hooks at this pin, so the dispatcher is the testable
+  route.
 
 ## Licence and source
 
-LGPL-3.0-only. The complete corresponding source (the three `src/*.rs` files and
-`tools/gen_content.py`) travels with the package; `LICENSE` carries the full LGPL v3 / GPL v3
-text. Original work © Satherov; port © AdLf0208.
+LGPL-3.0-only. The complete corresponding source of the native mod (the three `src/*.rs` files)
+travels inside the package; `LICENSE` carries the full LGPL v3 / GPL v3 text. The content
+generator lives in this port's tree (`tools/gen_content.py`) and is not part of the shipped
+package. Original work © Satherov; port © AdLf0208.
 
 ## Build
 
