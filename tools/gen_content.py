@@ -64,9 +64,16 @@ def generated_files() -> dict[str, bytes]:
                                    ("assets/utilityvest/models/item/", ".json")]:
                 files[prefix + name + suffix] = jar.read(prefix + name + suffix)
         for lang in ("en_us", "ja_jp", "pt_br"):
-            files[f"assets/utilityvest/lang/{lang}.json"] = jar.read(
-                f"assets/utilityvest/lang/{lang}.json"
-            )
+            raw = jar.read(f"assets/utilityvest/lang/{lang}.json")
+            if lang == "en_us":
+                # The registered swap keybind's Controls label (0.1.8); the jar has none.
+                anchor = b'"key.utilityvest.save": "Save",\n'
+                assert raw.count(anchor) == 1, "en_us save label anchor not unique"
+                raw = raw.replace(
+                    anchor,
+                    anchor + b'  "key.utilityvest.swap": "Swap With Vest Slot 1",\n',
+                )
+            files[f"assets/utilityvest/lang/{lang}.json"] = raw
         files["data/utilityvest/tags/item/utility_vest.json"] = jar.read(
             "data/utilityvest/tags/item/utility_vest.json"
         )

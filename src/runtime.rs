@@ -497,9 +497,59 @@ pub fn swap_index(idx: Option<usize>, storage: &[Option<SlotStack>]) -> Option<u
     }
 }
 
+/// The registered swap keybind's id within this mod (`Registrar::register_key_mapping`).
+pub const SWAP_KEY_ID: &str = "swap";
+
+/// The swap keybind's default key (rebindable in Options > Controls).
+pub const SWAP_KEY_DEFAULT: &str = "key.keyboard.v";
+
+/// The server command a consumed swap-key click sends. `None` without a click,
+/// so a held or released key never acts (fail-closed).
+pub fn swap_key_command(click: bool) -> Option<String> {
+    click.then(|| "/utilityvest swap 0".to_owned())
+}
+
+/// Whether a key event is a fresh press of the key the swap binding currently
+/// names (the player's saved binding, or the declared default). Releases,
+/// repeats-as-non-presses, other keys, and an unbound mapping never act.
+pub fn swap_key_presses(binding_key: Option<&str>, event_key: &str, press: bool) -> bool {
+    press && binding_key == Some(event_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_key_press_matches_only_the_bound_key_on_press() {
+        assert!(swap_key_presses(
+            Some("key.keyboard.v"),
+            "key.keyboard.v",
+            true
+        ));
+        assert!(!swap_key_presses(
+            Some("key.keyboard.v"),
+            "key.keyboard.b",
+            true
+        ));
+        assert!(!swap_key_presses(
+            Some("key.keyboard.v"),
+            "key.keyboard.v",
+            false
+        ));
+        assert!(!swap_key_presses(None, "key.keyboard.v", true));
+    }
+
+    #[test]
+    fn swap_key_click_sends_only_the_swap_zero_command() {
+        assert_eq!(SWAP_KEY_ID, "swap");
+        assert_eq!(SWAP_KEY_DEFAULT, "key.keyboard.v");
+        assert_eq!(
+            swap_key_command(true),
+            Some("/utilityvest swap 0".to_owned())
+        );
+        assert_eq!(swap_key_command(false), None);
+    }
 
     fn stack(item: &str, count: u32) -> Option<SlotStack> {
         Some(SlotStack::new(item, count))

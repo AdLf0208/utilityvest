@@ -1,6 +1,6 @@
 # Utility Vest — port notes
 
-Skills: superpowers/using-superpowers, brainstorming, writing-plans, test-driven-development, systematic-debugging, verification-before-completion; BeautifulRust/rust-best-practices, rust-review
+Skills: superpowers/using-superpowers, writing-plans, test-driven-development, systematic-debugging, verification-before-completion; BeautifulRust/rust-best-practices
 
 ## Class, tier, approach
 
@@ -119,7 +119,7 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
 | save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
-| Curios slot / keybinds / radial / filter GUI | not ported | pin gap: client-only key hooks, no Curios |
+| Curios slot / keybinds / radial / filter GUI | partial (0.1.8) | swap keybind (default V) tested in game (`tools/e2e-keys.sh`); other upstream keys (gui/save/load/restock/wheel) and the radial/filter screens remain commands/not ported; no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
 | `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
 | tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
@@ -544,12 +544,64 @@ Delivered `.hmod`: `ports/utilityvest/utilityvest.hmod`, **61,559 bytes**, SHA-2
 `Cargo.lock`. Publishable: yes — LGPL-3.0-only rank 1, complete corresponding source in the
 package; not published in this slice (orchestrator owns publishing, on retained PR #1880).
 
+## Verification (0.1.8 — keybind swap, gaps 2+5)
+
+**Measurement first** (`evidence/utilityvest/keybind-11cd443/measurement-1.log`,
+`measurement-2.log`). Upstream inventory (jar `en_us.json` + `FINDINGS.md`): keys
+`gui` ("Open Gui"), `load`, `save`, `restock`, `radial` ("Open Radial Menu", hold +
+number = quick-select), wheel up/down; four payloads (OpenVest, Restock, SaveLoad,
+SwapTool). At pin `11cd443` the client→server path **exists**: `input_key` (client,
+listen) and `key_mapping_pre` (client, cancel) hooks, `Registrar::register_key_mapping`
+(`crates/horizon-mod-vocab/src/parts/key_mappings.rs`), `mod_key`/`consume_click` on
+`ClientHost` (`host/client_input.rs`), `PayloadsClientHost::send_payload_to_server`
+(`host/payloads.rs`) with a serverbound `IPayloadHandler` registrar, and
+`NetworkClientHost::send_chat` (`host/network.rs`, API 404). Prior ports prove the
+pieces: `controlling`/`keybindbundles` register mappings, `buildinggadgets2` sends
+chat from a client hook on a both-side mod.
+
+**Implemented route.** One registered mapping (`swap`, default `key.keyboard.v`,
+label `key.utilityvest.swap` — new `en_us` line via `gen_content.py`, `--check` clean)
+plus `input_key`: a fresh press of the key the binding *currently* names
+(`ClientHost::mod_key` — saved binding or default; pure rule `swap_key_presses`)
+sends `/utilityvest swap 0` as the acting player's own chat (`support::on_input_key`),
+so the proven 0.1.6 server swap runs acting-player-scoped and fail-closed; a refused
+send mutates nothing locally. The textbook `client_tick_post` + `consume_click` route
+was built first and **measured dead in game for this both-side mod** (two debug runs,
+`keybind-11cd443/e2e-keys-debug.log` / `e2e-keys-debug2.log`: `input_key` fired with
+`host.on("utilityvest") == true` and the right key names, but no click was ever
+consumed and no chat was ever sent) — recorded here rather than silently dropped; a
+future pin re-check should retest it before switching back.
+
+**TDD red → green.** `unit-red.log`: `E0425 SWAP_KEY_ID/SWAP_KEY_DEFAULT/swap_key_command`,
+exit 101. After the rule+glue: 32 passed. Second red for the press-match rule
+(`unit-red2.log`, `E0425 swap_key_presses`), then `unit2.log` →
+`test result: ok. 33 passed; 0 failed`; clippy `-D warnings` clean, fmt clean.
+
+**In game** (`tools/e2e-keys.sh`, exact 0.1.8 bytes): worn vest with stone ×7 in
+storage slot 0, held diamond pickaxe; an unbound-key tap (`key.keyboard.b`) changed
+nothing; `ctl key v tap` answered (parsed chat)
+`swapped minecraft:diamond_pickaxe x1 into vest slot 0, took minecraft:stone x7 to hand`,
+hand read `minecraft:stone` via `ctl inventory`, and `take 0` read back
+`took 1 from vest slot 0`. `SELFTEST=keys` inverts the hand assertion → `FAIL … EXIT:1`.
+Prior legs re-proven on these bytes: default e2e, stick control, atomic default +
+inverted, upgrade default + inverted — all green as recorded in `VALIDATION.md`.
+
+Delivered `.hmod`: `ports/utilityvest/utilityvest.hmod`, **63,655 bytes**, SHA-256
+`6ee4f02a3f3ddaf689ee0513741b7c5f7f2ee5b4782859b5e2b2e733fb7fd51d`, `check`/`fits`
+exit 0 at pin `11cd443`. Publishable: yes — LGPL-3.0-only rank 1, complete
+corresponding source in the package; not published in this slice (orchestrator owns
+publishing, on retained PR #1880).
+
 ## Gaps and deviations
 
 1. **Curios body slot** -> vanilla equipment slot 41 (`set_inventory_slot`) — the pin has no
    Curios registry; documented above and proven in game. `swap` reads that slot first.
-2. **Keybinds** -> `/utilityvest` commands — the key hooks are client-side listen only; the
-   radial hotkey that would call `swap` cannot send a server action at this pin.
+2. **Keybinds** -> `/utilityvest` commands, plus (0.1.8) the registered **swap keybind**
+   (default V, rebindable in Controls) driving the same server action. Measured at
+   `11cd443`: `input_key` + `mod_key` + `send_chat` reach the server reliably, while the
+   `client_tick_post` + `consume_click` route never counted a click for this both-side
+   mod in game (debug logs under `keybind-11cd443/`). The remaining upstream keys
+   (gui/save/load/restock/wheel) are still commands only.
 3. **Two handlers in one registration (fixed in 0.1.3)** — upstream's `filters` and `storage`
    are two `ComponentItemHandler`s. The pin reads one slot count per item, so they are now two
    disjoint halves of the single `item_container` (storage lower, filter templates upper).
@@ -562,8 +614,12 @@ package; not published in this slice (orchestrator owns publishing, on retained 
    taken stack rather than inside the recipe's assemble step, because at pin `11cd443`
    `prepare_item_craft` cannot rewrite an existing result (supply-only dispatch) — limits
    recorded in the 0.1.7 section.
-5. **Radial/filter GUI, payloads, client config** — not ported. `swap` is ported in 0.1.1 as the
-   `/utilityvest swap <slot>` server action, using the body equipment slot in place of Curios.
+5. **Radial/filter GUI, payloads, client config** — screens/payloads/config not ported. The
+   radial's quick-select *action* is ported (0.1.1 as `/utilityvest swap <slot>`, 0.1.8 also
+   behind the V keybind), using the body equipment slot in place of Curios. A typed
+   serverbound payload channel exists at this pin (`PayloadRegistrar::play_to_server`) but
+   the chat-command route was chosen: it reuses the proven acting-player-scoped server
+   actions verbatim instead of duplicating them behind a second transport.
 6. **`swap` two-way move** — `ItemPlace::exchange` consumes the stack it displaces, so the port
    takes the stored stack out first, writes it into the selected hotbar slot, then inserts the
    held stack into the vacated container slot, all in one transaction. Net result matches upstream
@@ -582,27 +638,24 @@ package; not published in this slice (orchestrator owns publishing, on retained 
 
 ## Next slice
 
-**Family:** keybind/radial actions — gaps 2 and 5 ("Keybinds -> `/utilityvest` commands" and
-"Radial/filter GUI, payloads, client config — not ported"). Upstream drives `save`/`load`/
-`restock`/radial-swap from client keybinds; this port exposes them only as chat commands
-because the client key hooks were listen-only with no client→server action helper.
+**Family:** the remaining upstream keybinds (gap 2 remainder) — `save`/`load`/`restock`
+(and the wheel cycle) behind registered mappings, driven by the proven 0.1.8
+`input_key` + `mod_key` + `send_chat` route; the radial/filter *screens* (gap 5) stay
+behind them. Upstream inventory (jar `en_us.json`): `key.utilityvest.{gui,load,save,
+restock,radial}`, wheel up/down, with number-key bank selection for save/load.
 
-**Exact gap lines:** gap 2 — "**Keybinds** -> `/utilityvest` commands — the key hooks are
-client-side listen only; the radial hotkey that would call `swap` cannot send a server action
-at this pin"; gap 5 — "**Radial/filter GUI, payloads, client config** — not ported."
+**Exact gap lines:** gap 2 — "the remaining upstream keys (gui/save/load/restock/wheel)
+are still commands only"; gap 5's screens remain not ported.
 
-**Why it fits the tier:** `machines` (the actions themselves are this port's proven server
-commands) plus a client half, which the tier allows when stated. **Measure first** at the
-current pin (it gained +70 hooks at `11cd443`): grep `surface.json` and the SDK api-source
-for a client→server action/payload helper reachable from a key hook
-(`client.*action|send_payload|key.*server`), and check whether `native_key`/`input_key`
-listeners can call a stamped send helper. If none exists, stop with `blocked(<symbol>)`
-quoting the grep — a named stop is a complete result, and the commands stay as they are.
+**Why it fits the tier:** `machines` actions (already proven server commands) plus the
+client half 0.1.8 established; each new key is one mapping + one pure press-match rule,
+no new transport. Bank selection needs a decision first: upstream binds save/load to
+key+number, which `input_key` can read from the event's modifiers/digit — measure that
+before registering, and keep the command forms as the fallback.
 
-**In-game assertion that proves it:** with a worn vest whose slot 0 holds stone and a held
-diamond pickaxe, tap the swap keybind through `ctl keys tap <KEY>` (or the radial's
-quick-select entry) and assert the parsed hand change
-(`ctl inventory` `.held.item` becoming `minecraft:stone`) with the pickaxe read back from
-vest slot 0 via `take 0` — the same two parsed reads the proven `/utilityvest swap 0` legs
-use, driven by the key instead of chat. `SELFTEST=keys` inverts the hand assertion to
-expect the pickaxe unchanged and ends `EXIT:1`.
+**In-game assertion that proves it:** with a worn vest whose filter half names only
+dirt, loose dirt 5 and stone 6 in the inventory, tap the restock keybind through
+`ctl key <KEY> tap` and assert the parsed counts move (`ctl inventory` dirt `5 -> 0`,
+stone `6 -> 6`, chat `restocked …`) with no `/utilityvest` chat sent by the harness;
+`SELFTEST=restock-key` inverts the dirt assertion and ends `EXIT:1`. (Done in 0.1.8 for
+swap: `ctl key v tap` → hand `minecraft:stone`, `take 0` → `took 1 from vest slot 0`.)

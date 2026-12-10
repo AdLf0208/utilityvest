@@ -5,8 +5,8 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    Flow, Hooks, HostSide, ItemCraftedEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost,
+    ClientHost, Flow, Hooks, HostSide, InputKeyEvent, ItemCraftedEvent, PlayerTickPostEvent,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost,
 };
 
 pub mod runtime;
@@ -51,6 +51,12 @@ impl Hooks for Mod {
             event.inputs,
             &self.pending,
         );
+    }
+
+    /// A press of the swap keybind's bound key; the send runs the server swap
+    /// as the acting player (see `support::on_input_key` for why this route).
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
+        support::on_input_key(host, event);
     }
 
     /// End of a player's server tick: land any upgrade carry whose taken

@@ -14,15 +14,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use mod_api::{
-    Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host, HostTransaction,
-    ItemPlace, ItemResource, ItemStack, PlayerRef, RegisterCommandsEvent, Registrar,
-    RunModCommandEvent, ServerHost, Text, Transaction, backend_of,
+    ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host,
+    HostTransaction, ItemPlace, ItemResource, ItemStack, KeyRegistration, PlayerRef,
+    RegisterCommandsEvent, Registrar, RunModCommandEvent, ServerHost, Text, Transaction,
+    backend_of,
 };
 
 use crate::runtime::{
-    BANKS, HOTBAR_SLOTS, Move, SlotStack, VEST_IDS, can_receive, container_slot_count,
-    filter_ids_of, is_vest, load_plan, restock_plan, save_plan, slots_for, storage_half_of,
-    swap_index, upgrade_carry, upgrade_tier,
+    BANKS, HOTBAR_SLOTS, Move, SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, VEST_IDS, can_receive,
+    container_slot_count, filter_ids_of, is_vest, load_plan, restock_plan, save_plan, slots_for,
+    storage_half_of, swap_index, swap_key_command, swap_key_presses, upgrade_carry, upgrade_tier,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
@@ -36,6 +37,41 @@ pub fn declare(r: &mut dyn Registrar) {
     for id in VEST_IDS {
         let key = r.item_key(id);
         r.item_container(&key, move |_: &dyn Host| container_slot_count(id));
+    }
+    // The radial quick-select's server action as a registered keybind (pin 11cd443:
+    // `Registrar::register_key_mapping` + `ClientHost::send_chat` reach the proven
+    // `/utilityvest swap` command; the key itself never mutates game state here).
+    r.register_key_mapping(
+        KeyRegistration::new(SWAP_KEY_ID, SWAP_KEY_DEFAULT).label("key.utilityvest.swap"),
+    );
+}
+
+/// A press of the swap keybind's currently bound key sends the swap command
+/// as this player's own chat line, so the server runs it acting-player-scoped
+/// and fail-closed like every `/utilityvest` command. A refused send does
+/// nothing (no local fallback mutation). Measured at `11cd443`: `input_key`
+/// fires for control-socket and window keys alike, while the
+/// `client_tick_post` + `consume_click` route never counted a click for this
+/// both-side mod in game (see notes), so the binding is read back with
+/// `mod_key` — the player's saved binding or the declared default — and
+/// matched against the physical key name.
+pub fn on_input_key(host: &mut dyn ClientHost, event: &mod_api::InputKeyEvent<'_>) {
+    let bound = host
+        .mod_key("utilityvest", SWAP_KEY_ID)
+        .map(|(key, _mods)| key);
+    if !swap_key_presses(
+        bound.as_deref(),
+        event.key,
+        event.action == mod_api::KeyAction::Press,
+    ) && !swap_key_presses(
+        bound.as_deref(),
+        event.layout_key.unwrap_or_default(),
+        event.action == mod_api::KeyAction::Press,
+    ) {
+        return;
+    }
+    if let Some(line) = swap_key_command(true) {
+        let _ = host.send_chat(&line);
     }
 }
 

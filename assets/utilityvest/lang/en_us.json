@@ -20,6 +20,7 @@
   "key.utilityvest.radial": "Open Radial Menu",
   "key.utilityvest.restock": "Restock",
   "key.utilityvest.save": "Save",
+  "key.utilityvest.swap": "Swap With Vest Slot 1",
   "network.utilityvest.open_menu.failed": "Opening vest menu failed: %s",
   "network.utilityvest.restock.failed": "Restock payload failed: %s",
   "network.utilityvest.save_load.failed": "Hotbar save / load payload failed: %s",

@@ -1,3 +1,34 @@
+# Utility Vest 0.1.8 — validation (gaps 2+5: keybind swap reachable from a client key)
+
+Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, game 26.3, api 0.2.
+Package: `utilityvest.hmod`, 63,655 bytes, SHA-256
+`6ee4f02a3f3ddaf689ee0513741b7c5f7f2ee5b4782859b5e2b2e733fb7fd51d` (43 entries;
+promoted from `target/horizon-mod/` to the port root, packed `src/` matches the tree).
+
+**Measurement (gaps 2+5, `keybind-11cd443/measurement-*.log`).** Present at `11cd443`:
+`input_key`/`key_mapping_pre` client hooks, `Registrar::register_key_mapping`,
+`PayloadsClientHost::send_payload_to_server`, and `NetworkClientHost::send_chat`
+(API 404, `crates/horizon-mod-vocab/src/host/network.rs`). The implemented route is
+`register_key_mapping` (default `key.keyboard.v`, id `swap`) + `input_key` press matched
+against the saved binding via `ClientHost::mod_key` + `send_chat("/utilityvest swap 0")`
+— the proven server swap, acting-player-scoped and fail-closed. The textbook
+`client_tick_post` + `consume_click` route was measured dead for this both-side mod in
+game (debug runs `keybind-11cd443/e2e-keys-debug*.log`: `input_key` fired with
+`host.on("utilityvest")==true`, no click was ever consumed), so it is not used.
+
+| gate | evidence | result |
+|---|---|---|
+| pure-rule RED ×2 | `keybind-11cd443/unit-red.log`, `unit-red2.log` | `E0425 SWAP_KEY_ID/swap_key_command`, then `E0425 swap_key_presses`, exit 101 |
+| unit tests | `keybind-11cd443/unit2.log` | `test result: ok. 33 passed; 0 failed` |
+| clippy / fmt | `keybind-11cd443/clippy2.log`, `fmt.log` | 0 warnings; clean |
+| check / fits | `keybind-11cd443/check.log`, `fits.log` | 0.1.8, 63,655 B, `6ee4f02a…`, `check_exit=0`; `11cd443 made for`, `fits_exit=0` |
+| key swap (new) | `repin-11cd443/e2e-keys-default.log` | `swapped minecraft:diamond_pickaxe x1 into vest slot 0, took minecraft:stone x7 to hand`; hand `minecraft:stone`; `take 0` → `took 1 from vest slot 0`; unbound-key control unchanged; `PASS`, `EXIT:0` |
+| key inverted | `repin-11cd443/e2e-keys-selftest.log` | `FAIL: SELFTEST: the key tap changed the hand … to minecraft:stone`, `EXIT:1` |
+| prior legs on 0.1.8 | `repin-11cd443/e2e-default.log` (via `e2e-default.log`), `e2e-control.log`, `e2e-atomic-default.log`, `e2e-atomic-selftest.log`, `e2e-upgrade-default.log`, `e2e-upgrade-selftest.log` | default/control/atomic/upgrade `PASS EXIT:0`; the two inverted legs `FAIL EXIT:1` |
+
+---
+
 # Utility Vest 0.1.7 — validation (gap 4: tier upgrades carry their contents)
 
 Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
