@@ -427,6 +427,66 @@ pub fn load_plan(
     })
 }
 
+/// Whether an `item_crafted` take is a tier upgrade, and which tiers: the recipe id is the
+/// result vest's own id (each upgrade recipe is named for the tier it makes), the result is a
+/// vest above leather, and the grid held the vest one tier below. Returns
+/// `(lower_tier, upper_tier)` as indices into [`VEST_IDS`]; `None` for every other craft
+/// (including the base leather recipe, which has no lower vest to carry from).
+pub fn upgrade_tier(
+    recipe: &str,
+    result_id: &str,
+    inputs: &[Option<String>],
+) -> Option<(usize, usize)> {
+    if recipe != result_id {
+        return None;
+    }
+    let upper = VEST_IDS.iter().position(|vest| *vest == result_id)?;
+    if upper == 0 {
+        return None;
+    }
+    let lower = upper - 1;
+    inputs
+        .iter()
+        .flatten()
+        .any(|id| id == VEST_IDS[lower])
+        .then_some((lower, upper))
+}
+
+/// Map a lower vest's filled container slots onto the upgraded vest's slots, as
+/// `(upper_slot, lower_slot)` pairs in lower-slot order. Storage keeps its index (the upper
+/// vest's storage half starts at 0 and is wider); the filter half moves to the upper vest's
+/// filter base, which sits further out because the upper tier has more banks. A verbatim
+/// component copy would leave leather's templates inside iron's storage half, withdrawable —
+/// this remap is what keeps them templates. `None` when the tiers do not ascend or `lower`
+/// is wider than a container of `lower_banks` banks.
+pub fn upgrade_carry(
+    lower: &[Option<SlotStack>],
+    lower_banks: u8,
+    upper_banks: u8,
+) -> Option<Vec<(usize, usize)>> {
+    if upper_banks <= lower_banks || lower_banks == 0 {
+        return None;
+    }
+    let lower_handler = handler_slots(lower_banks);
+    if lower.len() > 2 * lower_handler {
+        return None;
+    }
+    let upper_handler = handler_slots(upper_banks);
+    let mut carry = Vec::new();
+    for (lower_slot, stack) in lower.iter().enumerate() {
+        if stack.is_none() {
+            continue;
+        }
+        let upper_slot = if lower_slot < lower_handler {
+            lower_slot
+        } else {
+            upper_handler + (lower_slot - lower_handler)
+        };
+        carry.push((upper_slot, lower_slot));
+    }
+    Some(carry)
+}
+
 /// The container slot `swap` targets: an explicit slot in range, or the first empty slot when
 /// `idx` is `None` (upstream's `-1`). `None` when nothing can be swapped.
 pub fn swap_index(idx: Option<usize>, storage: &[Option<SlotStack>]) -> Option<usize> {
@@ -919,6 +979,64 @@ mod tests {
         assert!(
             can_receive(&post, &plan.overflow),
             "one empty post-load slot receives the overflow whole"
+        );
+    }
+
+    // --- 0.1.7: tier upgrade carries the container (gap 4) ---
+
+    #[test]
+    fn upgrade_carry_keeps_storage_indices_and_moves_filters_to_the_upper_base() {
+        // Leather (1 bank): storage slot 0 holds dirt, filter slots 9 and 17 hold templates.
+        let mut lower: Vec<Option<SlotStack>> = vec![None; 18];
+        lower[0] = stack("minecraft:dirt", 7);
+        lower[9] = stack("minecraft:stone", 3);
+        lower[17] = stack("minecraft:diamond", 1);
+        // Iron (2 banks): storage stays at 0, templates move to the iron filter base (18).
+        assert_eq!(
+            upgrade_carry(&lower, 1, 2),
+            Some(vec![(0, 0), (18, 9), (26, 17)])
+        );
+        // An empty lower vest carries nothing.
+        let empty: Vec<Option<SlotStack>> = vec![None; 18];
+        assert_eq!(upgrade_carry(&empty, 1, 2), Some(Vec::new()));
+    }
+
+    #[test]
+    fn upgrade_carry_refuses_non_ascending_tiers_and_foreign_widths() {
+        let lower: Vec<Option<SlotStack>> = vec![None; 18];
+        assert_eq!(upgrade_carry(&lower, 1, 1), None);
+        assert_eq!(upgrade_carry(&lower, 2, 1), None);
+        // Wider than a 1-bank container (18 slots): not this tier's container.
+        let wide: Vec<Option<SlotStack>> = vec![None; 19];
+        assert_eq!(upgrade_carry(&wide, 1, 2), None);
+    }
+
+    #[test]
+    fn upgrade_tier_recognizes_only_the_consecutive_upgrade_craft() {
+        let leather = Some(VEST_IDS[0].to_owned());
+        let inputs = [None, leather.clone(), None];
+        assert_eq!(
+            upgrade_tier(VEST_IDS[1], VEST_IDS[1], &inputs),
+            Some((0, 1)),
+            "iron recipe, iron result, leather centre"
+        );
+        // The base leather recipe has no lower vest.
+        assert_eq!(upgrade_tier(VEST_IDS[0], VEST_IDS[0], &inputs), None);
+        // A wrong centre (a stick where the previous vest belongs) is not an upgrade.
+        let stick = [Some("minecraft:stick".to_owned())];
+        assert_eq!(upgrade_tier(VEST_IDS[1], VEST_IDS[1], &stick), None);
+        // A recipe/result mismatch is not an upgrade either.
+        assert_eq!(upgrade_tier(VEST_IDS[2], VEST_IDS[1], &inputs), None);
+        // The last step of the chain works the same way.
+        let diamond = [Some(VEST_IDS[3].to_owned())];
+        assert_eq!(
+            upgrade_tier(VEST_IDS[4], VEST_IDS[4], &diamond),
+            Some((3, 4))
+        );
+        // A non-vest result never upgrades.
+        assert_eq!(
+            upgrade_tier("minecraft:stone", "minecraft:stone", &inputs),
+            None
         );
     }
 

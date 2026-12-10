@@ -121,7 +121,8 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
 | Curios slot / keybinds / radial / filter GUI | not ported | pin gap: client-only key hooks, no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
-| `vest_id` component / upgrade NBT | not ported | plain shaped recipes (deviation above) |
+| `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
+| tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
 
 ## Verification (0.1.1 — swap slice)
 
@@ -468,6 +469,81 @@ Delivered `.hmod`: `ports/utilityvest/utilityvest.hmod`, **56,587 bytes**, SHA-2
 `a96813ef8c2ec12f6d7316e2f1c69738c101a7d07a1df0fd756565a616932e5b`, 43 entries, no
 packed `Cargo.lock`; packed `src/` byte-identical to the tree.
 
+## Verification (0.1.7 — tier upgrades carry their contents, gap 4)
+
+**Surface measurement first** (`evidence/utilityvest/upgrade-surface.log`). The obvious
+craft-result hook exists but cannot rewrite a data recipe's result at this pin:
+`prepare_item_craft` is `replace`-contract and returns `Option<ItemStack>`, yet its generated
+dispatch (`crates/horizon-mod-vocab/generated/mod_api_generated.rs:14666-14667`) returns
+early `if result.is_some() { return; }` — it only supplies a result where the game has none
+(the engine's own test says so: "No recipe takes one dirt: the result is the mods'",
+`native_stations_tests.rs:180`). Its event also carries no grid and no result, and
+`player_container_menu` "Refuses crafting tables" (`host/players.rs:306-310`), so the input
+vest cannot even be read there. The viable surface is post-take: `item_crafted`
+(`hook:item_crafted`, listen) hands the recipe id, the taken stack *with its components*
+and the pre-take grid rows; the floating-stack helpers `backend_of(host)::item_container_slots`
+/ `item_container_insert_slot` read and rebuild a stack's `minecraft:container` without a
+place. So the pre-take rewrite route is `blocked(prepare_item_craft:is_some-guard)` and the
+carry is implemented post-take instead — stated plainly rather than faked.
+
+**How the carry lands.** `support::on_item_crafted` recognises a consecutive-tier upgrade
+(pure rule `runtime::upgrade_tier`: recipe id == result vest id, grid held the vest one tier
+down), reads the lower vest's slots, remaps them with `runtime::upgrade_carry` (storage
+keeps its indices; templates move from the lower filter base to the upper vest's — a
+verbatim component copy would strand leather templates at iron slots 9..18, inside iron
+*storage*, withdrawable and invisible to `restock`), and rebuilds the taken stack slot by
+slot, each insert checked whole (a partial insert drops the whole carry). A shift-click
+take is already in the inventory and is rewritten at once; a normal click leaves the stack
+on the cursor, which no API can reach for a crafting table, so the prepared stack waits in
+a per-player pending queue applied by `player_tick_post` — and again at `/utilityvest`
+command entry, so the acting player cannot race it — to the first still-empty vest of the
+upgraded tier in *their* inventory. Fail-closed throughout: unavailable player, missing
+candidate, or a 600-tick expiry drops the carry and the craft stands as the old plain
+recipe did. Recorded limits of the post-take shape: contents land on the taken stack when
+it reaches the inventory (within a tick of being set down, not before the take), the
+candidate is the first empty vest of that tier (a second empty upgraded vest already
+carried could receive another vest's contents), and a result dropped on the ground past
+the expiry keeps nothing.
+
+**TDD red → green.** `evidence/utilityvest/upgrade-unit-red.log`: the two new rules with
+stubs — `test result: FAILED. 29 passed; 2 failed`
+(`upgrade_carry_keeps_storage_indices_and_moves_filters_to_the_upper_base`,
+`upgrade_tier_recognizes_only_the_consecutive_upgrade_craft`). After the rules and glue:
+`upgrade-unit.log` → `test result: ok. 31 passed; 0 failed` (`Compiling utilityvest v0.1.7`),
+clippy `-D warnings` clean (`upgrade-clippy.log`), fmt clean (`upgrade-fmt.log`; the first
+check's diff is `upgrade-fmt-red.log`). Two compile findings on the way, both recorded:
+the floating-stack helpers live on the host `Backend`, not on `Host`
+(`backend_of(host)?.item_container_slots/insert_slot`), and the engine-acceptance test
+needed `Mod::default()` once `Mod` grew its pending-queue field.
+
+**In game** (`tools/e2e-upgrade.sh`, launcher-built game, exact 0.1.7 bytes): 7 dirt banked
+(`stored 7`), a stone template saved, stone cleared, leather→iron crafted in a real table
+(`upgrade result -> utilityvest:iron_utility_vest x1`), then `take 0` →
+`took 7 from vest slot 0` with the dirt count at 7; post-upgrade `restock` moved stone
+`5 -> 0` and left dirt `13 -> 13` — the remap discriminator (a verbatim copy leaves an
+empty filter set, which matches everything and would have moved the dirt). Empty-vest
+control: `slot 0 empty`. `SELFTEST=upgrade` inverts the take assertion to the pre-0.1.7
+`slot 0 empty` and ends `FAIL … EXIT:1`. One harness defect was found and fixed on the way:
+the crafted vest lands in main-inventory slot 9 where `ctl select <item>` (hotbar only)
+cannot reach it and the script died silently under `set -e`; the leg now hands the vest to
+the hand via the proven `wear`/`remove` pair and says so in the script.
+
+| gate | evidence | result |
+|---|---|---|
+| surface measurement | `evidence/utilityvest/upgrade-surface.log` | `prepare_item_craft` supply-only (`result.is_some()` guard); post-take `item_crafted` + backend container helpers measured present |
+| pure-rule RED | `evidence/utilityvest/upgrade-unit-red.log` | `FAILED. 29 passed; 2 failed`, `test_exit=101` |
+| unit tests / clippy / fmt | `upgrade-unit.log`, `upgrade-clippy.log`, `upgrade-fmt.log` | 31 passed; 0 warnings; clean |
+| check / fits | `upgrade-check.log`, `upgrade-fits.log` | 0.1.7, 61,559 B, `d7ce2e73…`, `check_exit=0`; `11cd443 made for`, `fits_exit=0` |
+| launcher native-build | `upgrade-launcher-build.log` | `native-11cd443-43f4f0a14c03 built and selected`, `utilityvest 0.1.7` |
+| upgrade default | `repin-11cd443/e2e-upgrade-default.log` | `took 7 from vest slot 0`; `stone 5 -> 0, dirt 13 -> 13`; control `slot 0 empty`; `PASS EXIT:0` |
+| upgrade inverted | `repin-11cd443/e2e-upgrade-selftest.log` | `FAIL: SELFTEST: upgrade take answered 'took 7 from vest slot 0', expected the pre-0.1.7 'slot 0 empty'`, `EXIT:1` |
+| prior legs on 0.1.7 bytes | `repin-11cd443/e2e-default.log`, `e2e-control.log`, `e2e-load-selftest.log`, `e2e-tier5.log`, `e2e-tier5-selftest.log`, `e2e-atomic-default.log`, `e2e-atomic-selftest.log` | default/control/tier5/atomic `PASS EXIT:0`; the three inverted legs `FAIL EXIT:1` |
+
+Delivered `.hmod`: `ports/utilityvest/utilityvest.hmod`, **61,559 bytes**, SHA-256
+`d7ce2e73b4c994b4feec3a5391130645f543ffd5a77bf1431bca149b65b8b146`, 43 entries, no packed
+`Cargo.lock`. Publishable: yes — LGPL-3.0-only rank 1, complete corresponding source in the
+package; not published in this slice (orchestrator owns publishing, on retained PR #1880).
+
 ## Gaps and deviations
 
 1. **Curios body slot** -> vanilla equipment slot 41 (`set_inventory_slot`) — the pin has no
@@ -480,8 +556,12 @@ packed `Cargo.lock`; packed `src/` byte-identical to the tree.
    `save` is a non-destructive template write again, `restock` matches the filter set, and
    `take`/`store`/`swap`/`load` cannot reach the templates. The one-container conserving-move
    workaround from 0.1.2 is gone; the duplication fix stays intact.
-4. **`upgrade` recipe serializer** -> plain shaped recipes; the vest id/contents are not copied
-   on tier upgrade.
+4. **`upgrade` recipe serializer** -> plain shaped recipes, with the contents now carried
+   (0.1.7, above). Two pieces of the upstream serializer remain unported: the `vest_id`
+   component is not copied (this port never had one), and the carry lands post-take on the
+   taken stack rather than inside the recipe's assemble step, because at pin `11cd443`
+   `prepare_item_craft` cannot rewrite an existing result (supply-only dispatch) — limits
+   recorded in the 0.1.7 section.
 5. **Radial/filter GUI, payloads, client config** — not ported. `swap` is ported in 0.1.1 as the
    `/utilityvest swap <slot>` server action, using the body equipment slot in place of Curios.
 6. **`swap` two-way move** — `ItemPlace::exchange` consumes the stack it displaces, so the port
@@ -502,25 +582,27 @@ packed `Cargo.lock`; packed `src/` byte-identical to the tree.
 
 ## Next slice
 
-**Family:** the `upgrade` transaction — gap 4. `upgrade` today is a **plain shaped recipe**
-(`data/utilityvest/recipe/*_utility_vest_upgrade*.json`): craft netherite vest + diamond vest and get
-the higher tier, but the lower vest's **container contents are destroyed** and the new vest starts
-empty. Upstream copies the container (and the `vest_id`) onto the upgraded stack, which is the one
-place where this port silently loses a player's items rather than refusing.
+**Family:** keybind/radial actions — gaps 2 and 5 ("Keybinds -> `/utilityvest` commands" and
+"Radial/filter GUI, payloads, client config — not ported"). Upstream drives `save`/`load`/
+`restock`/radial-swap from client keybinds; this port exposes them only as chat commands
+because the client key hooks were listen-only with no client→server action helper.
 
-**Exact gap line:** gap 4 — "`upgrade` recipe serializer -> plain shaped recipes; the vest id/contents
-are not copied on tier upgrade."
+**Exact gap lines:** gap 2 — "**Keybinds** -> `/utilityvest` commands — the key hooks are
+client-side listen only; the radial hotkey that would call `swap` cannot send a server action
+at this pin"; gap 5 — "**Radial/filter GUI, payloads, client config** — not ported."
 
-**Why it fits the tier:** `machines` — same `item_container` provider and `Registrar`; this slice is
-mostly glue (read the two stacks, carry the storage/filter halves onto the result) plus one pure
-rule. It may need a hook for "recipe result crafting", so **measure first**: `grep -n "craft\|
-recipe_result\|on_craft" ports/_shared/sdk/11cd443/api-source/crates/horizon-mod-api/src/**/*.rs`
-and the pin's `native-hooks.json`. If no stampable hook exposes the crafted result, stop with
-`blocked(<symbol>)` quoting that grep — a stop that names the gap is a complete result, and the
-ordinary recipe must stay as it is rather than being faked.
+**Why it fits the tier:** `machines` (the actions themselves are this port's proven server
+commands) plus a client half, which the tier allows when stated. **Measure first** at the
+current pin (it gained +70 hooks at `11cd443`): grep `surface.json` and the SDK api-source
+for a client→server action/payload helper reachable from a key hook
+(`client.*action|send_payload|key.*server`), and check whether `native_key`/`input_key`
+listeners can call a stamped send helper. If none exists, stop with `blocked(<symbol>)`
+quoting the grep — a named stop is a complete result, and the commands stay as they are.
 
-**In-game assertion that proves it:** bank 7 dirt into a leather vest, craft the iron upgrade in a
-real table, then `ctl chat "/utilityvest take 0"` on the **upgraded** vest and assert
-`took 7 from vest slot 0` (the contents followed the tier). The current package loses them, so the
-same leg reads `slot 0 empty`. `SELFTEST=upgrade` inverts that to expect `slot 0 empty` and ends
-`EXIT:1`. TDD red first in a new `runtime::upgrade_plan` test.
+**In-game assertion that proves it:** with a worn vest whose slot 0 holds stone and a held
+diamond pickaxe, tap the swap keybind through `ctl keys tap <KEY>` (or the radial's
+quick-select entry) and assert the parsed hand change
+(`ctl inventory` `.held.item` becoming `minecraft:stone`) with the pickaxe read back from
+vest slot 0 via `take 0` — the same two parsed reads the proven `/utilityvest swap 0` legs
+use, driven by the key instead of chat. `SELFTEST=keys` inverts the hand assertion to
+expect the pickaxe unchanged and ends `EXIT:1`.

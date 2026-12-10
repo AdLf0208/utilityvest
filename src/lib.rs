@@ -2,17 +2,22 @@
 //!
 //! The pure rules live in [`runtime`] and are unit-tested without the game; [`support`] is the
 //! only module that reads and writes the game's state. The one `impl Hooks` is below.
+use std::sync::Mutex;
+
 use mod_api::{
-    Flow, Hooks, RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent,
-    ServerHost,
+    Flow, Hooks, HostSide, ItemCraftedEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
+    RegistrationContext, RunModCommandEvent, ServerHost,
 };
 
 pub mod runtime;
 pub mod support;
 
-/// The mod keeps no Rust state: one instance serves every hook.
+/// The mod's only state: upgrade carries in flight between a craft take and
+/// the taken vest reaching its owner's inventory (see `support`).
 #[derive(Default)]
-struct Mod;
+struct Mod {
+    pending: Mutex<support::PendingUpgrades>,
+}
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
@@ -32,7 +37,29 @@ impl Hooks for Mod {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> Flow {
-        support::run(host, event)
+        support::run(host, event, &self.pending)
+    }
+
+    /// A crafting take: when it upgrades a loaded vest, carry its contents
+    /// onto the upgraded stack (see `support::on_item_crafted`).
+    fn item_crafted(&self, host: &mut dyn ServerHost, event: &mut ItemCraftedEvent<'_>) {
+        support::on_item_crafted(
+            host,
+            event.player,
+            event.recipe,
+            event.stack,
+            event.inputs,
+            &self.pending,
+        );
+    }
+
+    /// End of a player's server tick: land any upgrade carry whose taken
+    /// stack has reached this player's inventory. Client ticks do nothing.
+    fn player_tick_post(&self, host: HostSide, event: &mut PlayerTickPostEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        support::apply_pending_upgrades(host, event.player, &self.pending, true);
     }
 }
 
@@ -51,7 +78,10 @@ mod tests {
             position: &position,
             rule_count: 0,
         };
-        let mods = vec![mod_api::ModEntry::new("utilityvest", Box::new(Mod))];
+        let mods = vec![mod_api::ModEntry::new(
+            "utilityvest",
+            Box::new(Mod::default()),
+        )];
         let refused =
             mod_api::__private::install_parts(&mods, &schema, |_: &mod_api::DimensionSettings| {
                 false

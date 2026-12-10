@@ -14,13 +14,21 @@
 # Upstream's Curios body slot, keybinds, radial menu, filter menu and the custom `upgrade` recipe
 # serializer are not expressible at this pin; the deviations are recorded in notes.md.
 #
+# Tier upgrades (0.1.7) carry the lower vest's storage and filter contents onto the upgraded
+# stack: the `item_crafted` take is heard with the pre-take grid, the contents are remapped
+# (storage keeps its indices, templates move to the upper tier's filter base), and the carry
+# is written onto the taken vest in its owner's inventory, acting-player-scoped and
+# all-or-nothing. The pin cannot rewrite a recipe result before the take
+# (`prepare_item_craft` supplies only a missing result), so the carry lands on the taken
+# stack as it reaches the inventory, within one tick of it being set down.
+#
 # Licence: LGPL-3.0-only (from META-INF/neoforge.mods.toml and the upstream repository), rank 1
 # copyleft — publishable under the same licence with the complete source, which travels in the
 # package. Credit: Satherov <https://github.com/Satherov/Utility-Vest>.
 id = "utilityvest"
 name = "Utility Vest"
-version = "0.1.6"
-description = """Utility Vest for Horizon: five wearable vest tiers with separate filter and storage handlers, hotbar save/load, tool quick-select swap and restock. It carries the five items, their recipes and tags, registers both item-container halves, and exposes the wear/store/take/save/load/restock/swap actions through `/utilityvest` commands (upstream's keybinds are client-only at this pin). `save` writes match-only templates into the filter handler and leaves the hotbar intact; `take` reads only storage, so no copy can be minted. Every transfer is acting-player-scoped and atomic: the vest acted on must sit in the acting player's own inventory, and a transfer whose destination cannot receive the whole count is refused before anything moves. Multiplayer warning: the vest carries its contents on the item stack and its commands stay at permission level 0 as personal convenience, not secure shared storage; restrict those commands at the proxy if your server needs to."""
+version = "0.1.7"
+description = """Utility Vest for Horizon: five wearable vest tiers with separate filter and storage handlers, hotbar save/load, tool quick-select swap and restock. It carries the five items, their recipes and tags, registers both item-container halves, and exposes the wear/store/take/save/load/restock/swap actions through `/utilityvest` commands (upstream's keybinds are client-only at this pin). `save` writes match-only templates into the filter handler and leaves the hotbar intact; `take` reads only storage, so no copy can be minted. Every transfer is acting-player-scoped and atomic: the vest acted on must sit in the acting player's own inventory, and a transfer whose destination cannot receive the whole count is refused before anything moves. Tier upgrades carry the lower vest's storage and filter contents onto the upgraded stack. Multiplayer warning: the vest carries its contents on the item stack and its commands stay at permission level 0 as personal convenience, not secure shared storage; restrict those commands at the proxy if your server needs to."""
 authors = ["Satherov", "AdLf0208"]
 api = "0.2"
 side = "both"

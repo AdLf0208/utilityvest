@@ -11,17 +11,18 @@
 //! (recorded as a deviation in `notes.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use mod_api::{
     Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host, HostTransaction,
     ItemPlace, ItemResource, ItemStack, PlayerRef, RegisterCommandsEvent, Registrar,
-    RunModCommandEvent, ServerHost, Text, Transaction,
+    RunModCommandEvent, ServerHost, Text, Transaction, backend_of,
 };
 
 use crate::runtime::{
     BANKS, HOTBAR_SLOTS, Move, SlotStack, VEST_IDS, can_receive, container_slot_count,
     filter_ids_of, is_vest, load_plan, restock_plan, save_plan, slots_for, storage_half_of,
-    swap_index,
+    swap_index, upgrade_carry, upgrade_tier,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
@@ -68,7 +69,11 @@ fn command_words(invocation: &CommandInvocation) -> Vec<String> {
 }
 
 /// Dispatch one parsed `/utilityvest` line, answering the player with the parsed result.
-pub fn run(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
+pub fn run(
+    host: &mut dyn ServerHost,
+    event: &mut RunModCommandEvent<'_>,
+    pending: &Mutex<PendingUpgrades>,
+) -> Flow {
     let words = command_words(event.command);
     if words.first().map(String::as_str) != Some("utilityvest") {
         return Flow::Continue;
@@ -86,6 +91,10 @@ pub fn run(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flo
         let _ = player.tell(host, Text::literal("unavailable player"));
         return Flow::Cancel;
     }
+    // A tier upgrade taken a moment ago may still be waiting for its contents to be
+    // carried onto the upgraded stack (see `on_item_crafted`); land it before this
+    // command reads the vest, so the carry cannot be raced by the acting player.
+    apply_pending_upgrades(host, player, pending, false);
     let action = words.get(1).map(String::as_str).unwrap_or_default();
     let argument = words
         .get(2)
@@ -907,4 +916,198 @@ fn swap_at(
                 .unwrap_or_else(|| "nothing".to_owned())
         ),
     }
+}
+
+// --- Tier upgrade carry (0.1.7, gap 4) ---
+//
+// The pin has no hook that can rewrite a data recipe's result before the take:
+// `prepare_item_craft` is supply-only (its generated dispatch returns early when a
+// result already exists, `if result.is_some() { return; }`, and its event carries
+// neither the grid nor the result; `player_container_menu` refuses crafting
+// tables). What exists is `item_crafted`, heard after the take with the recipe,
+// the taken stack and the pre-take grid. The taken stack is already on the
+// cursor (a normal click) or in the inventory (a shift-click); the cursor of a
+// crafting table is not reachable, so the carry lands in two steps: build the
+// upgraded stack with the lower vest's contents remapped onto it (storage at
+// the same indices, filter templates at the upper tier's filter base), write it
+// straight over the taken stack when that stack is already in the acting
+// player's inventory, and otherwise hold it in a per-player pending queue that
+// `player_tick_post` (and the next `/utilityvest` command, so a player cannot
+// race it) applies to the first still-empty vest of the upgraded tier. Every
+// step is scoped to the acting player and fails closed: a slot that will not
+// take its whole stack drops the whole carry rather than landing half of it.
+
+/// One in-flight upgrade carry: the upgraded stack, contents already remapped,
+/// waiting to be written over the taken vest in its owner's inventory.
+#[derive(Clone)]
+pub struct PendingUpgrade {
+    pub result_id: String,
+    pub prepared: ItemStack,
+    pub ticks_left: u32,
+}
+
+/// Per-player pending upgrade carries, keyed by the crafting player's UUID.
+pub type PendingUpgrades = BTreeMap<u128, Vec<PendingUpgrade>>;
+
+/// How long a carry may wait for the taken stack to reach the inventory
+/// (30 s at 20 TPS): a player who keeps the result on the cursor or drops it
+/// on the ground past this loses the carry, exactly as the plain recipe lost
+/// the contents before — never a partial or misdirected write.
+const UPGRADE_PENDING_TICKS: u32 = 600;
+
+/// The slot of a just-crafted vest of tier `result_id` sitting empty in the
+/// player's inventory: right item, count one, and no container contents yet.
+/// A vest the player already loaded (or the prepared carry itself, once
+/// applied) never matches, so an applied carry cannot be applied twice.
+fn fresh_upgrade_slot(host: &dyn Host, player: PlayerRef, result_id: &str) -> Option<u32> {
+    player
+        .inventory_slots(host)?
+        .iter()
+        .find_map(|(slot, stack)| {
+            (stack.item().id(host) == result_id
+                && stack.count() == 1
+                && container_slots(host, stack)
+                    .is_none_or(|slots| slots.iter().all(Option::is_none)))
+            .then_some(*slot)
+        })
+}
+
+/// The slots of one item of `stack` (its `minecraft:container`), through the
+/// host backend the game's own item handler uses.
+fn container_slots(host: &dyn Host, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
+    backend_of(host)?.item_container_slots(stack)
+}
+
+/// Write `prepared` over the fresh upgraded vest in `player`'s inventory.
+/// Returns whether the write landed; the caller keeps the carry pending
+/// otherwise, so a refused write is retried, never lost silently mid-flight.
+fn apply_prepared(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    result_id: &str,
+    prepared: &ItemStack,
+) -> bool {
+    if !player_available(host, player) {
+        return false;
+    }
+    let Some(slot) = fresh_upgrade_slot(&*host, player, result_id) else {
+        return false;
+    };
+    player
+        .set_inventory_slot(host, slot, Some(prepared.clone()))
+        .is_ok()
+}
+
+/// Land every pending carry of `player` whose taken stack has reached their
+/// inventory, expiring carries whose wait ran out. `tick` ages the queue by
+/// one player tick; command entry applies without ageing, so merely using the
+/// vest never burns a carry's budget.
+pub fn apply_pending_upgrades(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    pending: &Mutex<PendingUpgrades>,
+    tick: bool,
+) {
+    let uuid = player.uuid();
+    // Hooks dispatch serially on the server thread, so nothing pushes a new
+    // carry while this runs; snapshot, apply unlocked, write the rest back.
+    let snapshot: Vec<PendingUpgrade> = {
+        let guard = pending.lock().expect("upgrade pending lock poisoned");
+        guard.get(&uuid).cloned().unwrap_or_default()
+    };
+    if snapshot.is_empty() {
+        return;
+    }
+    let mut remaining: Vec<PendingUpgrade> = Vec::new();
+    for mut carry in snapshot {
+        if tick {
+            carry.ticks_left = carry.ticks_left.saturating_sub(1);
+        }
+        if apply_prepared(host, player, &carry.result_id, &carry.prepared) {
+            continue;
+        }
+        if carry.ticks_left > 0 {
+            remaining.push(carry);
+        }
+    }
+    let mut guard = pending.lock().expect("upgrade pending lock poisoned");
+    if remaining.is_empty() {
+        guard.remove(&uuid);
+    } else {
+        guard.insert(uuid, remaining);
+    }
+}
+
+/// Hear a crafting take and, when it is a tier upgrade of a loaded vest, carry
+/// the lower vest's storage and filter contents onto the upgraded stack.
+pub fn on_item_crafted(
+    host: &mut dyn ServerHost,
+    player_uuid: u128,
+    recipe: &str,
+    result_stack: &ItemStack,
+    inputs: &[Option<ItemStack>],
+    pending: &Mutex<PendingUpgrades>,
+) {
+    let result_id = result_stack.item().id(&*host);
+    let input_ids: Vec<Option<String>> = inputs
+        .iter()
+        .map(|stack| stack.as_ref().map(|stack| stack.item().id(&*host)))
+        .collect();
+    let Some((lower, upper)) = upgrade_tier(recipe, &result_id, &input_ids) else {
+        return;
+    };
+    let Some(input_vest) = inputs
+        .iter()
+        .flatten()
+        .find(|stack| stack.item().id(&*host) == VEST_IDS[lower])
+    else {
+        return;
+    };
+    let Some(lower_slots) = container_slots(&*host, input_vest) else {
+        return;
+    };
+    let plain: Vec<Option<SlotStack>> = lower_slots
+        .iter()
+        .map(|stack| {
+            stack.as_ref().map(|stack| SlotStack {
+                item: stack.item().id(&*host),
+                count: stack.count(),
+            })
+        })
+        .collect();
+    let Some(carry) = upgrade_carry(&plain, BANKS[lower], BANKS[upper]) else {
+        return;
+    };
+    if carry.is_empty() {
+        return;
+    }
+    // Build the upgraded stack on the taken one. Each insert is checked whole:
+    // a slot that takes only part of its stack drops the entire carry instead
+    // of landing a half-remapped vest.
+    let mut prepared = result_stack.clone();
+    for (upper_slot, lower_slot) in carry {
+        let Some(real) = lower_slots.get(lower_slot).and_then(Option::as_ref) else {
+            return;
+        };
+        match backend_of(&*host)
+            .and_then(|backend| backend.item_container_insert_slot(&prepared, upper_slot, real))
+        {
+            Some((moved, next)) if moved == real.count() => prepared = next,
+            _ => return,
+        }
+    }
+    // A shift-click put the taken stack straight into the inventory; a normal
+    // click leaves it on the cursor, where the pending queue finds it once the
+    // player sets it down (see the module note above).
+    if let Some(player) = host.player(player_uuid)
+        && apply_prepared(host, player, &result_id, &prepared)
+    {
+        return;
+    }
+    let mut guard = pending.lock().expect("upgrade pending lock poisoned");
+    guard.entry(player_uuid).or_default().push(PendingUpgrade {
+        result_id,
+        prepared,
+        ticks_left: UPGRADE_PENDING_TICKS,
+    });
 }
