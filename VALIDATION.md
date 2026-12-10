@@ -1,3 +1,27 @@
+# Utility Vest 0.1.9 — validation (gap 2 remainder: restock key + save/load bank chords)
+
+Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, game 26.3, api 0.2.
+Package: `utilityvest.hmod`, 67,259 bytes, SHA-256
+`6d475aff239217fc9db736ddba0637da1c02b5d01dcab3c3635403a451404998` (43 entries;
+packed `src/` byte-identical to the tree).
+
+| gate | evidence | result |
+|---|---|---|
+| pure-rule RED ×3 | `keybinds2-11cd443/unit-red.log`, `unit-red2.log`, `unit-red3.log` | `E0425 RESTOCK_KEY_ID/...` exit 101 etc. |
+| in-game RED (anchor in hotbar) | `keybinds2-11cd443/e2e-restockkey-red2.log` | restock + Alt+1 save worked; Ctrl+1 load put the loaded stack in body 41 (`FAIL … EXIT:1`) — fixed by `runtime::anchor_slot` (main inventory first) |
+| unit tests / clippy / fmt | `keybinds2-11cd443/unit.log`, `clippy.log`, `fmt.log` (re-run fresh this session) | 40 passed; 0 warnings; clean |
+| check / fits | `keybinds2-11cd443/check.log`, `fits.log` (re-run fresh) | 0.1.9, 67,259 B, `6d475aff…`, exit 0; `11cd443 made for`, exit 0 |
+| launcher native-build | `keybinds2-11cd443/launcher-build.log` | `native-11cd443-9955ed9b63c1 built and selected`, utilityvest 0.1.9 |
+| restock key (new) | `repin-11cd443/e2e-restockkey-default.log` | dirt `5 -> 0`, stone `6 -> 6`, chat `restocked 5 …`, no harness restock command; Alt+1 then Ctrl+1 chords proven in the same leg; `PASS EXIT:0` |
+| restock-key inverted | `repin-11cd443/e2e-restockkey-selftest.log` | `FAIL: SELFTEST: the restock key tap moved dirt (5 -> 0)…`, `EXIT:1` |
+| swap key (0.1.8) still green | `repin-11cd443/e2e-keys-default.log`, `e2e-keys-selftest.log` | `PASS EXIT:0` / `FAIL EXIT:1` |
+| atomic (0.1.6) legs | `repin-11cd443/e2e-atomic-default.log`, `e2e-atomic-selftest.log` | `PASS EXIT:0` / `FAIL EXIT:1` |
+| upgrade (0.1.7) legs | `repin-11cd443/e2e-upgrade-default.log`, `e2e-upgrade-selftest.log` | `PASS EXIT:0` / `FAIL EXIT:1` (inverted leg re-run to completion this session; previous run was truncated by a provider death) |
+| wheel measurement | `keybinds2-11cd443/wheel-measurement.log` | `hook:mouse_scrolling` is gameplay hotbar scroll; wheel `blocked(radial-screen)`, gui/radial `blocked(radial/filter-screens)` |
+
+---
+
 # Utility Vest 0.1.8 — validation (gaps 2+5: keybind swap reachable from a client key)
 
 Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins

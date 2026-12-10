@@ -21,8 +21,10 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    BANKS, HOTBAR_SLOTS, Move, SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, VEST_IDS, can_receive,
-    container_slot_count, filter_ids_of, is_vest, load_plan, restock_plan, save_plan, slots_for,
+    BANKS, HOTBAR_SLOTS, LOAD_KEY_DEFAULT, LOAD_KEY_ID, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID,
+    SAVE_KEY_DEFAULT, SAVE_KEY_ID, SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, VEST_IDS,
+    binding_presses, can_receive, container_slot_count, filter_ids_of, is_vest, load_plan,
+    restock_key_command, restock_plan, save_load_key_command, save_plan, slots_for,
     storage_half_of, swap_index, swap_key_command, swap_key_presses, upgrade_carry, upgrade_tier,
 };
 
@@ -44,6 +46,20 @@ pub fn declare(r: &mut dyn Registrar) {
     r.register_key_mapping(
         KeyRegistration::new(SWAP_KEY_ID, SWAP_KEY_DEFAULT).label("key.utilityvest.swap"),
     );
+    // Restock (upstream default X): the same proven route — a press of the
+    // bound key sends `/utilityvest restock` as the player's own chat.
+    r.register_key_mapping(
+        KeyRegistration::new(RESTOCK_KEY_ID, RESTOCK_KEY_DEFAULT).label("key.utilityvest.restock"),
+    );
+    // Save/load (upstream defaults LEFT_ALT / LEFT_CONTROL): the mappings name
+    // the modifier keys themselves; `on_input_key` reads a bank digit pressed
+    // while one is held (upstream's `SAVE.isDown()` + digit row).
+    r.register_key_mapping(
+        KeyRegistration::new(SAVE_KEY_ID, SAVE_KEY_DEFAULT).label("key.utilityvest.save"),
+    );
+    r.register_key_mapping(
+        KeyRegistration::new(LOAD_KEY_ID, LOAD_KEY_DEFAULT).label("key.utilityvest.load"),
+    );
 }
 
 /// A press of the swap keybind's currently bound key sends the swap command
@@ -56,21 +72,65 @@ pub fn declare(r: &mut dyn Registrar) {
 /// `mod_key` — the player's saved binding or the declared default — and
 /// matched against the physical key name.
 pub fn on_input_key(host: &mut dyn ClientHost, event: &mod_api::InputKeyEvent<'_>) {
+    let press = event.action == mod_api::KeyAction::Press;
+    // Restock first, for the same reason upstream's `handleKeybinds` checks it
+    // before the radial key: one bound press sends exactly one command.
+    let restock_bound = host
+        .mod_key("utilityvest", RESTOCK_KEY_ID)
+        .map(|(key, _mods)| key);
+    if binding_presses(restock_bound.as_deref(), event.key, press)
+        || binding_presses(
+            restock_bound.as_deref(),
+            event.layout_key.unwrap_or_default(),
+            press,
+        )
+    {
+        if let Some(line) = restock_key_command(true) {
+            let _ = host.send_chat(&line);
+        }
+        return;
+    }
     let bound = host
         .mod_key("utilityvest", SWAP_KEY_ID)
         .map(|(key, _mods)| key);
-    if !swap_key_presses(
-        bound.as_deref(),
-        event.key,
-        event.action == mod_api::KeyAction::Press,
-    ) && !swap_key_presses(
-        bound.as_deref(),
-        event.layout_key.unwrap_or_default(),
-        event.action == mod_api::KeyAction::Press,
-    ) {
+    if swap_key_presses(bound.as_deref(), event.key, press)
+        || swap_key_presses(
+            bound.as_deref(),
+            event.layout_key.unwrap_or_default(),
+            press,
+        )
+    {
+        if let Some(line) = swap_key_command(true) {
+            let _ = host.send_chat(&line);
+        }
         return;
     }
-    if let Some(line) = swap_key_command(true) {
+    // Save/load bank chord: a bank digit (physical key only, as upstream's
+    // `event.getKey() - GLFW_KEY_1`) pressed while the SAVE or LOAD mapping is
+    // held. Both held signals are read where they are true: `is_down` is
+    // upstream's own test, and the event's modifier bits are the same held
+    // keys captured on the digit event itself (the pure rule decides). A fresh
+    // press only (upstream's `GLFW_PRESS` gate): without it the digit's
+    // release — modifiers still set — would send the command a second time
+    // (measured in game: one Alt+1 tap saved twice).
+    if !press {
+        return;
+    }
+    let save_bound = host
+        .mod_key("utilityvest", SAVE_KEY_ID)
+        .map(|(key, _mods)| key);
+    let load_bound = host
+        .mod_key("utilityvest", LOAD_KEY_ID)
+        .map(|(key, _mods)| key);
+    let command = save_load_key_command(
+        event.key,
+        event.modifiers,
+        save_bound.as_deref(),
+        load_bound.as_deref(),
+        host.is_down("utilityvest", SAVE_KEY_ID),
+        host.is_down("utilityvest", LOAD_KEY_ID),
+    );
+    if let Some(line) = command {
         let _ = host.send_chat(&line);
     }
 }
@@ -227,8 +287,11 @@ fn placed_vest(host: &mut dyn ServerHost, player: PlayerRef) -> Option<(ItemPlac
         return None;
     }
     let selected = player.selected_slot(host).unwrap_or(0) as u32;
-    let occupied: BTreeSet<u32> = inventory.iter().map(|(slot, _)| *slot).collect();
-    let free = (0..36).find(|slot| !occupied.contains(slot) && *slot != selected)?;
+    let occupied: Vec<u32> = inventory.iter().map(|(slot, _)| *slot).collect();
+    // Main-inventory slots first (`runtime::anchor_slot`): a hotbar anchor
+    // would be read as a hotbar stack by `save`/`load` and collide with
+    // `load`'s planned hotbar writes.
+    let free = crate::runtime::anchor_slot(&occupied, selected)?;
     // Write the anchor slot first and clear the body slot second, so a failed write
     // never strands the vest nowhere; on the second failure the anchor copy is undone.
     if player.set_inventory_slot(host, free, Some(worn)).is_err() {

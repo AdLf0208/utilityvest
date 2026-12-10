@@ -119,7 +119,7 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
 | save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
-| Curios slot / keybinds / radial / filter GUI | partial (0.1.8) | swap keybind (default V) tested in game (`tools/e2e-keys.sh`); other upstream keys (gui/save/load/restock/wheel) and the radial/filter screens remain commands/not ported; no Curios |
+| Curios slot / keybinds / radial / filter GUI | partial (0.1.9) | swap (V), restock (X) and save/load bank chords (Alt/Ctrl + 1-5) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`); gui/radial/wheel keys `blocked(radial/filter-screens)`; radial/filter screens not ported; no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
 | `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
 | tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
@@ -592,16 +592,79 @@ exit 0 at pin `11cd443`. Publishable: yes — LGPL-3.0-only rank 1, complete
 corresponding source in the package; not published in this slice (orchestrator owns
 publishing, on retained PR #1880).
 
+## Verification (0.1.9 — remaining keybinds: restock, save/load bank chords)
+
+**Upstream inventory** (jar `en_us.json` + `FINDINGS.md`, `UVKeybindManager`): keys
+`gui` ("Open Gui"), `load`, `save`, `restock`, `radial` ("Open Radial Menu", hold +
+number = quick-select), wheel up/down (`input.utilityvest.wheel.up/down`, radial-menu
+scroll); four payloads (OpenVest, Restock, SaveLoad, SwapTool). Defaults measured
+from upstream: restock `GLFW_KEY_X`, save is itself bound to `GLFW_KEY_LEFT_ALT`,
+load to `GLFW_KEY_LEFT_CONTROL`, and save/load select the bank with a physical
+digit 1..5 pressed while the modifier mapping is held (`event.getKey() - GLFW_KEY_1`,
+rows >= 5 refused; SAVE checked before LOAD).
+
+**Bank-selection measurement.** The 0.1.8 route reads both signals a chord needs:
+`input_key` events carry the physical key **and** GLFW modifier bits (alt 4,
+control 2), and `ClientHost::is_down(mod, id)` reads upstream's own `SAVE.isDown()`
+test. So key+number is honestly expressible: pure rule `save_load_key_command`
+(digit 1..5 only, fresh press only — a release with modifiers still set must not
+re-fire; SAVE wins ties; the modifier bit counts only while the binding still names
+that modifier key, so rebinding SAVE away from Alt stops Alt+digit saving),
+glue in `support::on_input_key` alongside restock (`binding_presses`) and swap.
+Three registered mappings (`restock` X, `save` LEFT_ALT, `load` LEFT_CONTROL;
+labels already in `en_us`) send `/utilityvest restock|save <bank>|load <bank>` as
+the acting player's own chat. No `client_tick_post`+`consume_click` anywhere
+(measured dead at 0.1.8).
+
+**TDD red → green.** `keybinds2-11cd443/unit-red.log` (`E0425 RESTOCK_KEY_ID/
+restock_key_command/binding_presses`, exit 101), `unit-red2.log` (save/load chord
+rules), `unit-red3.log` (anchor rule). In-game red `e2e-restockkey-red2.log`:
+restock and the Alt+1 save chord already worked, but Ctrl+1 load restored the
+vest into the body slot instead of the stone — the worn-vest anchor sat in
+hotbar slot 2, `load`'s planned hotbar write overwrote it, and the restore moved
+the loaded stack. Fixed as `runtime::anchor_slot` (main inventory 9..36 first,
+hotbar only as fallback, never the selected slot; unit-tested with the red's
+exact occupancy). Green: **40 passed** (was 33), clippy `-D warnings` clean,
+`cargo fmt --check` clean (all re-run fresh on the final bytes).
+
+**In game** (`tools/e2e-restock.sh`, exact 0.1.9 bytes, launcher-built game):
+worn vest filtering only dirt, loose dirt 5 + stone 6, no harness restock
+command sent; unbound-key tap (`b`) changed nothing; `ctl key x tap` → parsed
+inventory dirt `5 -> 0`, stone `6 -> 6`, chat `restocked 5 item(s) into the vest`.
+The same leg then proves the chords end-to-end: Alt+1 re-saves bank 1 from the
+current hotbar (next X restock moves stone `6 -> 0`, leaves dirt `4 -> 4`), and
+Ctrl+1 loads bank 1 back (stone `0 -> 6`, dirt stays 4, chat `loaded bank 1: …`).
+`SELFTEST=restock-key` inverts the dirt assertion → `FAIL … EXIT:1`. Prior legs
+re-proven on these bytes: swap-key default + inverted, atomic (0.1.6) default +
+inverted, upgrade (0.1.7) default + inverted (the inverted leg was re-run to
+completion after the previous agent's provider death truncated its log).
+
+**Wheel/gui/radial keys.** Measured (`keybinds2-11cd443/wheel-measurement.log`):
+`surface.json` has `hook:mouse_scrolling`, but it is *gameplay* hotbar scrolling
+(cancel skips hotbar handling) — upstream's wheel cycles the radial row inside
+`RadialMenuScreen`, which is not ported, so a standalone wheel mapping would
+hijack hotbar selection. Verdicts: wheel `blocked(radial-screen)`, gui/radial
+`blocked(radial/filter-screens)` (gap 5). Nothing faked.
+
+Delivered `.hmod`: `ports/utilityvest/utilityvest.hmod`, **67,259 bytes**, SHA-256
+`6d475aff239217fc9db736ddba0637da1c02b5d01dcab3c3635403a451404998`, `check`/`fits`
+exit 0 at pin `11cd443`. Publishable: yes — LGPL-3.0-only rank 1, complete
+corresponding source in the package; not published in this slice (orchestrator owns
+publishing, on retained PR #1880).
+
 ## Gaps and deviations
 
 1. **Curios body slot** -> vanilla equipment slot 41 (`set_inventory_slot`) — the pin has no
    Curios registry; documented above and proven in game. `swap` reads that slot first.
-2. **Keybinds** -> `/utilityvest` commands, plus (0.1.8) the registered **swap keybind**
-   (default V, rebindable in Controls) driving the same server action. Measured at
-   `11cd443`: `input_key` + `mod_key` + `send_chat` reach the server reliably, while the
-   `client_tick_post` + `consume_click` route never counted a click for this both-side
-   mod in game (debug logs under `keybind-11cd443/`). The remaining upstream keys
-   (gui/save/load/restock/wheel) are still commands only.
+2. **Keybinds** -> registered mappings on the proven route (0.1.8 swap V; 0.1.9 restock X
+   and the save/load bank chords Alt/Ctrl + 1-5), each sending the same server command
+   as the player's own chat. Measured at `11cd443`: `input_key` (physical key +
+   modifier bits) + `mod_key`/`is_down` + `send_chat` reach the server reliably, while
+   the `client_tick_post` + `consume_click` route never counted a click for this
+   both-side mod in game (debug logs under `keybind-11cd443/`). Remaining upstream keys:
+   `gui`/`radial` `blocked(radial/filter-screens)` and wheel `blocked(radial-screen)`
+   (`hook:mouse_scrolling` is gameplay hotbar scroll, not radial row cycling) — the
+   `/utilityvest` commands remain the fallback for their actions.
 3. **Two handlers in one registration (fixed in 0.1.3)** — upstream's `filters` and `storage`
    are two `ComponentItemHandler`s. The pin reads one slot count per item, so they are now two
    disjoint halves of the single `item_container` (storage lower, filter templates upper).
@@ -638,24 +701,22 @@ publishing, on retained PR #1880).
 
 ## Next slice
 
-**Family:** the remaining upstream keybinds (gap 2 remainder) — `save`/`load`/`restock`
-(and the wheel cycle) behind registered mappings, driven by the proven 0.1.8
-`input_key` + `mod_key` + `send_chat` route; the radial/filter *screens* (gap 5) stay
-behind them. Upstream inventory (jar `en_us.json`): `key.utilityvest.{gui,load,save,
-restock,radial}`, wheel up/down, with number-key bank selection for save/load.
+**Family:** the radial/filter *screens* behind the save/load chords (gap 5) — the
+inventory/filter menus the `gui` key opens and the radial quick-select the `radial`
+key (hold + number) and wheel cycle drive; every server action they would call
+already exists and is proven behind keys/commands.
 
-**Exact gap lines:** gap 2 — "the remaining upstream keys (gui/save/load/restock/wheel)
-are still commands only"; gap 5's screens remain not ported.
+**Exact gap lines:** gap 5 — "screens/payloads/config not ported"; gap 2 remainder —
+`gui`/`radial` `blocked(radial/filter-screens)`, wheel `blocked(radial-screen)`.
 
-**Why it fits the tier:** `machines` actions (already proven server commands) plus the
-client half 0.1.8 established; each new key is one mapping + one pure press-match rule,
-no new transport. Bank selection needs a decision first: upstream binds save/load to
-key+number, which `input_key` can read from the event's modifiers/digit — measure that
-before registering, and keep the command forms as the fallback.
+**Why it fits the tier:** `machines` tier is menus/screens plus capabilities; the
+capability half is done, so the screen half is the remaining shape. First measure
+which screen surface the pin offers for a both-side mod (server-built menu via
+`native_open_menu` as in other ports, or a client screen), and whether a typed
+serverbound payload or the proven own-chat route should carry its clicks.
 
-**In-game assertion that proves it:** with a worn vest whose filter half names only
-dirt, loose dirt 5 and stone 6 in the inventory, tap the restock keybind through
-`ctl key <KEY> tap` and assert the parsed counts move (`ctl inventory` dirt `5 -> 0`,
-stone `6 -> 6`, chat `restocked …`) with no `/utilityvest` chat sent by the harness;
-`SELFTEST=restock-key` inverts the dirt assertion and ends `EXIT:1`. (Done in 0.1.8 for
-swap: `ctl key v tap` → hand `minecraft:stone`, `take 0` → `took 1 from vest slot 0`.)
+**In-game assertion that proves it:** open the filter screen for a worn vest
+through its registered key/`use` path, set a dirt-only filter in the screen, close
+it, and assert a following restock key tap moves loose dirt `5 -> 0` while stone
+`6 -> 6` (parsed `ctl inventory` + chat), with a counterfactual (empty filter)
+moving both; `SELFTEST=<screen>` inverts the filtered assertion to `EXIT:1`.

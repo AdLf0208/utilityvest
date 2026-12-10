@@ -497,6 +497,22 @@ pub fn swap_index(idx: Option<usize>, storage: &[Option<SlotStack>]) -> Option<u
     }
 }
 
+/// The slot a worn vest is anchored in while an action addresses it (the pin
+/// has no `ItemPlace` for body slot 41): a free **main-inventory** slot
+/// (9..36) when one exists, else any free slot except the selected one.
+/// Main-inventory first is load-bearing, not cosmetic: `save` and `load`
+/// plan from hotbar slots 0..9, so an anchored vest sitting in the hotbar
+/// becomes a phantom template stack, and `load`'s planned hotbar write can
+/// overwrite the anchor slot — after which restoring "the vest at the
+/// anchor" moves the loaded stack to the body slot instead (measured in
+/// game by the 0.1.9 chord leg). `None` when every slot is occupied or is
+/// the selected one.
+pub fn anchor_slot(occupied: &[u32], selected: u32) -> Option<u32> {
+    (9..36)
+        .find(|slot| *slot != selected && !occupied.contains(slot))
+        .or_else(|| (0..36).find(|slot| *slot != selected && !occupied.contains(slot)))
+}
+
 /// The registered swap keybind's id within this mod (`Registrar::register_key_mapping`).
 pub const SWAP_KEY_ID: &str = "swap";
 
@@ -509,11 +525,102 @@ pub fn swap_key_command(click: bool) -> Option<String> {
     click.then(|| "/utilityvest swap 0".to_owned())
 }
 
+/// Whether a key event is a fresh press of the key a binding currently names
+/// (the player's saved binding, or the declared default). Releases,
+/// repeats-as-non-presses, other keys, and an unbound mapping never act.
+pub fn binding_presses(binding_key: Option<&str>, event_key: &str, press: bool) -> bool {
+    press && binding_key == Some(event_key)
+}
+
 /// Whether a key event is a fresh press of the key the swap binding currently
 /// names (the player's saved binding, or the declared default). Releases,
 /// repeats-as-non-presses, other keys, and an unbound mapping never act.
 pub fn swap_key_presses(binding_key: Option<&str>, event_key: &str, press: bool) -> bool {
-    press && binding_key == Some(event_key)
+    binding_presses(binding_key, event_key, press)
+}
+
+/// The registered restock keybind's id within this mod (`Registrar::register_key_mapping`).
+pub const RESTOCK_KEY_ID: &str = "restock";
+
+/// The restock keybind's default key (upstream `UVKeybindManager`'s
+/// `GLFW_KEY_X`; rebindable in Options > Controls).
+pub const RESTOCK_KEY_DEFAULT: &str = "key.keyboard.x";
+
+/// The server command a restock-key press sends. `None` without a press,
+/// so a held or released key never acts (fail-closed), like [`swap_key_command`].
+pub fn restock_key_command(press: bool) -> Option<String> {
+    press.then(|| "/utilityvest restock".to_owned())
+}
+
+/// The registered save keybind's id within this mod. Upstream binds SAVE to
+/// the LEFT_ALT key itself and reads digit presses while it is held, so the
+/// id names a modifier chord, not a standalone key.
+pub const SAVE_KEY_ID: &str = "save";
+
+/// The save keybind's default key (upstream `UVKeybindManager`'s
+/// `GLFW_KEY_LEFT_ALT`; rebindable in Options > Controls).
+pub const SAVE_KEY_DEFAULT: &str = "key.keyboard.left.alt";
+
+/// The registered load keybind's id within this mod (upstream LEFT_CONTROL,
+/// the mirror of [`SAVE_KEY_ID`]).
+pub const LOAD_KEY_ID: &str = "load";
+
+/// The load keybind's default key (upstream `UVKeybindManager`'s
+/// `GLFW_KEY_LEFT_CONTROL`; rebindable in Options > Controls).
+pub const LOAD_KEY_DEFAULT: &str = "key.keyboard.left.control";
+
+/// GLFW modifier bit for Control in `input_key` events (shift 1, control 2,
+/// alt 4, super 8 — the encoding the screen hooks use).
+pub const MODIFIER_CONTROL: u32 = 2;
+
+/// GLFW modifier bit for Alt in `input_key` events.
+pub const MODIFIER_ALT: u32 = 4;
+
+/// The bank a digit key names: upstream reads `event.getKey() - GLFW_KEY_1`
+/// and refuses rows at or past 5, so only physical `key.keyboard.1`..`.5`
+/// name a bank (the layout key is deliberately not consulted).
+pub fn bank_for_digit_key(key: &str) -> Option<u8> {
+    match key {
+        "key.keyboard.1" => Some(1),
+        "key.keyboard.2" => Some(2),
+        "key.keyboard.3" => Some(3),
+        "key.keyboard.4" => Some(4),
+        "key.keyboard.5" => Some(5),
+        _ => None,
+    }
+}
+
+/// The server command for a save/load chord: a bank digit pressed while its
+/// modifier is held. Held means upstream's `SAVE.isDown()` (the registered
+/// mapping `save_held`/`load_held` the glue reads), or — for a binding that
+/// still names that modifier key — the event's own modifier bit, which is
+/// the same physical fact read at the event. SAVE wins when both are held,
+/// exactly upstream's `if SAVE ... else if LOAD` order. `None` for a
+/// non-bank key or a bare digit with no modifier held.
+pub fn save_load_key_command(
+    digit_key: &str,
+    modifiers: u32,
+    save_binding: Option<&str>,
+    load_binding: Option<&str>,
+    save_held: bool,
+    load_held: bool,
+) -> Option<String> {
+    let bank = bank_for_digit_key(digit_key)?;
+    let alt_binding = save_binding.is_some_and(|binding| {
+        binding == "key.keyboard.left.alt" || binding == "key.keyboard.right.alt"
+    });
+    let control_binding = load_binding.is_some_and(|binding| {
+        binding == "key.keyboard.left.control" || binding == "key.keyboard.right.control"
+    });
+    let save_active = save_held || (alt_binding && modifiers & MODIFIER_ALT != 0);
+    let load_active = load_held || (control_binding && modifiers & MODIFIER_CONTROL != 0);
+    if save_active {
+        Some(format!("/utilityvest save {bank}"))
+    } else if load_active {
+        Some(format!("/utilityvest load {bank}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +656,155 @@ mod tests {
             Some("/utilityvest swap 0".to_owned())
         );
         assert_eq!(swap_key_command(false), None);
+    }
+
+    #[test]
+    fn restock_key_click_sends_only_the_restock_command() {
+        assert_eq!(RESTOCK_KEY_ID, "restock");
+        assert_eq!(RESTOCK_KEY_DEFAULT, "key.keyboard.x");
+        assert_eq!(
+            restock_key_command(true),
+            Some("/utilityvest restock".to_owned())
+        );
+        assert_eq!(restock_key_command(false), None);
+    }
+
+    // --- 0.1.9: worn-vest anchor slot preference (load/save hotbar pollution) ---
+    //
+    // `placed_vest` anchors a worn vest in a free slot so the pin can address
+    // it. Anchoring in the hotbar (0..9) pollutes the hotbar reads `save` and
+    // `load` plan from — templates gained a vest stack, and `load`'s planned
+    // hotbar write overwrote the anchored vest, after which the restore moved
+    // the *loaded* stack to the body slot (measured in game, 0.1.9 chord leg).
+    #[test]
+    fn anchor_slot_prefers_the_main_inventory_over_the_hotbar() {
+        // Slot 0 free (the selected slot is 1): the anchor must still be in
+        // the main inventory, never in the hotbar `save`/`load` read.
+        assert_eq!(anchor_slot(&[1, 2], 1), Some(9));
+        // Main inventory full: fall back to a free hotbar slot != selected.
+        let main_full: Vec<u32> = (9..36).collect();
+        assert_eq!(anchor_slot(&main_full, 3), Some(0));
+        // The selected slot is never the anchor, even in the fallback.
+        let only_selected_free: Vec<u32> = (0..36).filter(|s| *s != 7).collect();
+        assert_eq!(anchor_slot(&only_selected_free, 7), None);
+        assert_eq!(anchor_slot(&(0..36).collect::<Vec<_>>(), 0), None);
+    }
+
+    #[test]
+    fn binding_press_matches_only_the_bound_key_on_press() {
+        assert!(binding_presses(
+            Some("key.keyboard.x"),
+            "key.keyboard.x",
+            true
+        ));
+        assert!(!binding_presses(
+            Some("key.keyboard.x"),
+            "key.keyboard.b",
+            true
+        ));
+        assert!(!binding_presses(
+            Some("key.keyboard.x"),
+            "key.keyboard.x",
+            false
+        ));
+        assert!(!binding_presses(None, "key.keyboard.x", true));
+    }
+
+    // --- 0.1.9: save/load key+number bank selection (gap 2 remainder) ---
+    //
+    // Upstream (`UVKeybindManager`): SAVE is itself bound to LEFT_ALT and LOAD
+    // to LEFT_CONTROL; pressing digit 1..5 while SAVE `isDown()` sends
+    // `SaveLoadPayload(save=true, row)`, while LOAD is held `save=false`.
+    // SAVE is checked first. The digit is the physical key, not the layout key.
+    const SAVE_ALT: u32 = 4;
+    const LOAD_CTRL: u32 = 2;
+
+    #[test]
+    fn bank_for_digit_key_names_only_banks_one_to_five() {
+        assert_eq!(bank_for_digit_key("key.keyboard.1"), Some(1));
+        assert_eq!(bank_for_digit_key("key.keyboard.2"), Some(2));
+        assert_eq!(bank_for_digit_key("key.keyboard.5"), Some(5));
+        assert_eq!(bank_for_digit_key("key.keyboard.0"), None);
+        assert_eq!(bank_for_digit_key("key.keyboard.6"), None);
+        assert_eq!(bank_for_digit_key("key.keyboard.9"), None);
+        assert_eq!(bank_for_digit_key("key.keyboard.x"), None);
+    }
+
+    #[test]
+    fn save_load_chord_sends_the_named_bank_only_with_its_modifier() {
+        // Held-mapping path (upstream `SAVE.isDown()` / `LOAD.isDown()`).
+        assert_eq!(
+            save_load_key_command("key.keyboard.3", 0, None, None, true, false),
+            Some("/utilityvest save 3".to_owned())
+        );
+        assert_eq!(
+            save_load_key_command("key.keyboard.2", 0, None, None, false, true),
+            Some("/utilityvest load 2".to_owned())
+        );
+        // Neither held: a bare digit press selects a hotbar slot, nothing else.
+        assert_eq!(
+            save_load_key_command("key.keyboard.1", 0, None, None, false, false),
+            None
+        );
+        // A digit past bank 5 names no bank even with a modifier held.
+        assert_eq!(
+            save_load_key_command("key.keyboard.9", 0, None, None, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn save_load_chord_falls_back_to_the_modifier_bit_only_for_its_own_binding() {
+        // Event modifier bits count only while the binding still names that
+        // modifier key (the upstream defaults), so rebinding SAVE away from
+        // Alt stops Alt+digit from saving.
+        assert_eq!(
+            save_load_key_command(
+                "key.keyboard.1",
+                SAVE_ALT,
+                Some(SAVE_KEY_DEFAULT),
+                Some(LOAD_KEY_DEFAULT),
+                false,
+                false,
+            ),
+            Some("/utilityvest save 1".to_owned())
+        );
+        assert_eq!(
+            save_load_key_command(
+                "key.keyboard.4",
+                LOAD_CTRL,
+                Some(SAVE_KEY_DEFAULT),
+                Some(LOAD_KEY_DEFAULT),
+                false,
+                false,
+            ),
+            Some("/utilityvest load 4".to_owned())
+        );
+        assert_eq!(
+            save_load_key_command(
+                "key.keyboard.1",
+                SAVE_ALT,
+                Some("key.keyboard.y"),
+                Some(LOAD_KEY_DEFAULT),
+                false,
+                false,
+            ),
+            None,
+            "SAVE rebound to Y: the Alt bit alone no longer saves"
+        );
+        assert_eq!(SAVE_KEY_ID, "save");
+        assert_eq!(SAVE_KEY_DEFAULT, "key.keyboard.left.alt");
+        assert_eq!(LOAD_KEY_ID, "load");
+        assert_eq!(LOAD_KEY_DEFAULT, "key.keyboard.left.control");
+    }
+
+    #[test]
+    fn save_wins_over_load_when_both_modifiers_are_held() {
+        // Upstream checks SAVE first (`if SAVE.isDown() ... else if LOAD`).
+        assert_eq!(
+            save_load_key_command("key.keyboard.2", 0, None, None, true, true),
+            Some("/utilityvest save 2".to_owned())
+        );
     }
 
     fn stack(item: &str, count: u32) -> Option<SlotStack> {
