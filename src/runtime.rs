@@ -623,6 +623,134 @@ pub fn save_load_key_command(
     }
 }
 
+/// The filter-menu key's registration id (upstream `KEY_GUI`).
+pub const GUI_KEY_ID: &str = "gui";
+
+/// Upstream `KEY_GUI` default: GLFW key 82 (`R`), measured from the jar's
+/// `UVKeybindManager.<clinit>` constants (`bipush 82`).
+pub const GUI_KEY_DEFAULT: &str = "key.keyboard.r";
+
+/// A fresh press of the gui binding opens the filter menu (the server action
+/// behind `/utilityvest filters`); a release sends nothing.
+pub fn gui_key_command(press: bool) -> Option<String> {
+    press.then(|| "/utilityvest filters".to_owned())
+}
+
+/// Rows of the filter menu for a vest tier: one row per bank (upstream opens
+/// one menu type per row count, `FILTER_MENU_ONE..FIVE`).
+pub fn filter_menu_rows(banks: u8) -> Option<u8> {
+    // `open_menu` takes 1..=6 rows; a vest tier has 1..=5 banks, one row each.
+    (1..=5).contains(&banks).then_some(banks)
+}
+
+/// The container slot of filter-menu index `index` (0-based over all banks):
+/// the menu shows the whole filter half, whose first slot follows storage.
+pub fn filter_menu_global_slot(index: usize, banks: u8) -> Option<usize> {
+    (index < handler_slots(banks)).then_some(handler_slots(banks) + index)
+}
+
+/// Which part of the filter menu a click landed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuRegion {
+    /// Filter-menu slot `index` (the vest's filter half).
+    Filter(usize),
+    /// A player-inventory slot of the menu (`index` is the menu slot index).
+    Inventory(usize),
+}
+
+/// What one click in the filter menu does. `menu_clicked` moves nothing by
+/// itself; the glue executes this plan with checked counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilterClick {
+    /// Nothing moves (unsupported click mode, empty-on-empty, the vest slot).
+    Nothing,
+    /// Write a one-count copy of the cursor stack as the filter template.
+    SetTemplate {
+        /// Filter-menu index to write.
+        filter_index: usize,
+    },
+    /// Clear the filter template (empty cursor on a filled filter slot).
+    ClearTemplate {
+        /// Filter-menu index to clear.
+        filter_index: usize,
+    },
+    /// The cursor holds a vest: upstream rejects it and closes the menu.
+    RejectVest,
+    /// Take the whole inventory slot stack onto the cursor.
+    PickUp,
+    /// Put the whole cursor stack into the inventory slot (merging if same item).
+    PutDown,
+    /// Exchange the cursor and inventory slot stacks.
+    Swap,
+    /// Take `amount` off the inventory slot onto an empty cursor (right click).
+    PickUpHalf {
+        /// How many items the half-pickup takes (half, rounded up).
+        amount: u32,
+    },
+    /// Place one cursor item into the inventory slot (right click).
+    PlaceOne,
+}
+
+/// Plan one filter-menu click. Filter slots follow upstream `UVFilterMenu`:
+/// a carried stack copies one item into the slot unconsumed, a vest is
+/// rejected, and an empty cursor clears the template. Inventory slots follow
+/// vanilla pickup semantics (left: whole/swap; right: one/half), which the
+/// player needs to load the cursor in the first place. Click modes other
+/// than plain pickup (shift-click quick-move, drags) are unsupported here.
+pub fn filter_click(
+    region: MenuRegion,
+    slot: Option<&SlotStack>,
+    cursor: Option<&SlotStack>,
+    right: bool,
+    unsupported_mode: bool,
+) -> FilterClick {
+    if unsupported_mode {
+        return FilterClick::Nothing;
+    }
+    match region {
+        MenuRegion::Filter(index) => match cursor {
+            Some(carried) if is_vest(&carried.item) => FilterClick::RejectVest,
+            Some(_) => FilterClick::SetTemplate {
+                filter_index: index,
+            },
+            None if slot.is_some() => FilterClick::ClearTemplate {
+                filter_index: index,
+            },
+            None => FilterClick::Nothing,
+        },
+        MenuRegion::Inventory(_) => match (slot, cursor) {
+            (None, None) => FilterClick::Nothing,
+            (Some(in_slot), None) => {
+                if right {
+                    FilterClick::PickUpHalf {
+                        amount: in_slot.count.div_ceil(2),
+                    }
+                } else {
+                    FilterClick::PickUp
+                }
+            }
+            (None, Some(_)) => {
+                if right {
+                    FilterClick::PlaceOne
+                } else {
+                    FilterClick::PutDown
+                }
+            }
+            (Some(in_slot), Some(carried)) => {
+                if in_slot.item == carried.item {
+                    if right {
+                        FilterClick::PlaceOne
+                    } else {
+                        FilterClick::PutDown
+                    }
+                } else {
+                    FilterClick::Swap
+                }
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,6 +1489,150 @@ mod tests {
                 vest_slot: 1,
                 count: 3,
             }]
+        );
+    }
+
+    fn dirt(count: u32) -> SlotStack {
+        SlotStack::new("minecraft:dirt", count)
+    }
+
+    fn stone(count: u32) -> SlotStack {
+        SlotStack::new("minecraft:stone", count)
+    }
+
+    #[test]
+    fn gui_key_press_opens_filters_and_release_sends_nothing() {
+        assert_eq!(
+            gui_key_command(true).as_deref(),
+            Some("/utilityvest filters")
+        );
+        assert_eq!(gui_key_command(false), None);
+    }
+
+    #[test]
+    fn filter_menu_rows_follow_the_bank_count() {
+        assert_eq!(filter_menu_rows(1), Some(1));
+        assert_eq!(filter_menu_rows(5), Some(5));
+        assert_eq!(filter_menu_rows(0), None);
+        assert_eq!(filter_menu_rows(6), None);
+        assert_eq!(filter_menu_global_slot(0, 1), Some(9));
+        assert_eq!(filter_menu_global_slot(8, 1), Some(17));
+        assert_eq!(filter_menu_global_slot(9, 1), None);
+        assert_eq!(filter_menu_global_slot(44, 5), Some(89));
+    }
+
+    #[test]
+    fn a_carried_stack_copies_one_template_into_a_filter_slot() {
+        let cursor = dirt(5);
+        assert_eq!(
+            filter_click(MenuRegion::Filter(0), None, Some(&cursor), false, false),
+            FilterClick::SetTemplate { filter_index: 0 }
+        );
+        let filled = stone(1);
+        assert_eq!(
+            filter_click(
+                MenuRegion::Filter(3),
+                Some(&filled),
+                Some(&cursor),
+                true,
+                false
+            ),
+            FilterClick::SetTemplate { filter_index: 3 }
+        );
+    }
+
+    #[test]
+    fn a_vest_on_the_cursor_is_rejected_and_an_empty_cursor_clears() {
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        assert_eq!(
+            filter_click(MenuRegion::Filter(0), None, Some(&vest), false, false),
+            FilterClick::RejectVest
+        );
+        let filled = dirt(1);
+        assert_eq!(
+            filter_click(MenuRegion::Filter(2), Some(&filled), None, false, false),
+            FilterClick::ClearTemplate { filter_index: 2 }
+        );
+        assert_eq!(
+            filter_click(MenuRegion::Filter(2), None, None, false, false),
+            FilterClick::Nothing
+        );
+    }
+
+    #[test]
+    fn inventory_clicks_follow_vanilla_pickup_semantics() {
+        let slot = dirt(5);
+        let cursor = stone(3);
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, false),
+            FilterClick::PickUp
+        );
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), None, Some(&slot), false, false),
+            FilterClick::PutDown
+        );
+        assert_eq!(
+            filter_click(
+                MenuRegion::Inventory(300),
+                Some(&slot),
+                Some(&cursor),
+                false,
+                false
+            ),
+            FilterClick::Swap
+        );
+        let same = dirt(3);
+        assert_eq!(
+            filter_click(
+                MenuRegion::Inventory(300),
+                Some(&slot),
+                Some(&same),
+                false,
+                false
+            ),
+            FilterClick::PutDown
+        );
+    }
+
+    #[test]
+    fn right_clicks_place_one_or_pick_up_half() {
+        let slot = dirt(5);
+        let cursor = stone(3);
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), None, Some(&cursor), true, false),
+            FilterClick::PlaceOne
+        );
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, true, false),
+            FilterClick::PickUpHalf { amount: 3 }
+        );
+        let four = dirt(4);
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), Some(&four), None, true, false),
+            FilterClick::PickUpHalf { amount: 2 }
+        );
+        assert_eq!(
+            filter_click(
+                MenuRegion::Inventory(300),
+                Some(&slot),
+                Some(&cursor),
+                true,
+                false
+            ),
+            FilterClick::Swap
+        );
+    }
+
+    #[test]
+    fn unsupported_click_modes_move_nothing() {
+        let slot = dirt(5);
+        assert_eq!(
+            filter_click(MenuRegion::Filter(0), None, Some(&slot), false, true),
+            FilterClick::Nothing
+        );
+        assert_eq!(
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, true),
+            FilterClick::Nothing
         );
     }
 }

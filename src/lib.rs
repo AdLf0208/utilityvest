@@ -5,8 +5,9 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    ClientHost, Flow, Hooks, HostSide, InputKeyEvent, ItemCraftedEvent, PlayerTickPostEvent,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost,
+    ClientHost, Flow, Hooks, HostSide, InputKeyEvent, ItemCraftedEvent, MenuClickedEvent,
+    MenuClosedEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost,
 };
 
 pub mod runtime;
@@ -17,6 +18,8 @@ pub mod support;
 #[derive(Default)]
 struct Mod {
     pending: Mutex<support::PendingUpgrades>,
+    /// Open filter menus by (player, window), edited through `menu_clicked`.
+    filters: Mutex<support::FilterMenus>,
 }
 
 #[mod_api::horizon_mod]
@@ -37,7 +40,7 @@ impl Hooks for Mod {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> Flow {
-        support::run(host, event, &self.pending)
+        support::run(host, event, &self.pending, &self.filters)
     }
 
     /// A crafting take: when it upgrades a loaded vest, carry its contents
@@ -57,6 +60,17 @@ impl Hooks for Mod {
     /// as the acting player (see `support::on_input_key` for why this route).
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
         support::on_input_key(host, event);
+    }
+
+    /// A click in a filter menu this mod opened: execute the pure click plan
+    /// (template writes and cursor moves, all checked — see `support`).
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        support::on_menu_clicked(host, event, &self.filters);
+    }
+
+    /// A filter menu closed: forget it and restore a worn vest to body slot 41.
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+        support::on_menu_closed(host, event, &self.filters);
     }
 
     /// End of a player's server tick: land any upgrade carry whose taken

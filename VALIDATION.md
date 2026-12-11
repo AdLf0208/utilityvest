@@ -1,3 +1,26 @@
+# Utility Vest 0.1.10 — validation (gap 5 first screen: filter screen)
+
+Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, game 26.3, api 0.2.
+Package: `utilityvest.hmod`, 73,479 bytes, SHA-256
+`829c465422132ddecf188648f5a93357fb31dd488fadc8e89291fe0219dacaef`.
+
+| gate | evidence | result |
+|---|---|---|
+| screen gauge | `screens-11cd443/gauge.log`, `surface-gauge.txt`, `probe.log`, `probe2.log` | filter screen expressible via `open_menu`+`menu_clicked`; radial `blocked(radial-screen)` (no mod-owned client screen opener; `radial` = 4 gamepad-doc hits) |
+| pure-rule RED | `screens-11cd443/unit-red.log` | `FAILED. 41 passed; 6 failed`, exit 101 |
+| unit tests / clippy / fmt | `screens-11cd443/unit.log`, `clippy.log`, `fmt.log` | 47 passed; 0 warnings; clean |
+| check / fits | `screens-11cd443/check.log`, `fits.log` | 0.1.10, 73,479 B, `829c4654…`, exit 0; `11cd443 made for`, exit 0 |
+| launcher native-build | `screens-11cd443/launcher-build.log` | exit 0 |
+| filter screen (new) | `screens-11cd443/e2e-screen-default.log` | R key opens `Filters`; clicks set dirt x1 template, cursor dirt x5 untouched; restock dirt `5 -> 0`, stone `6 -> 6`; empty-filter counterfactual both moved; `PASS EXIT:0` |
+| screen inverted | `screens-11cd443/e2e-screen-selftest.log` | `FAIL: SELFTEST: the screen-set filter restock moved dirt (5 -> 0)…`, `EXIT:1` |
+| prior legs on 0.1.10 | `repin-11cd443/e2e-restockkey-default.log`, `e2e-keys-*.log`, `e2e-atomic-*.log`, `e2e-upgrade-default.log`, `e2e-upgrade-selftest.log` | defaults `PASS EXIT:0`; inverted `FAIL EXIT:1` (upgrade-selftest regenerated; previously truncated with no EXIT tail) |
+
+No screenshot is claimed for the screen leg (offscreen renderer, parsed
+`ctl screen` readback is the evidence).
+
+---
+
 # Utility Vest 0.1.9 — validation (gap 2 remainder: restock key + save/load bank chords)
 
 Pin: Horizon `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + horizon-mixins
