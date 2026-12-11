@@ -654,6 +654,8 @@ pub fn filter_menu_global_slot(index: usize, banks: u8) -> Option<usize> {
 pub enum MenuRegion {
     /// Filter-menu slot `index` (the vest's filter half).
     Filter(usize),
+    /// Storage-menu slot `index` (the vest's storage half).
+    Storage(usize),
     /// A player-inventory slot of the menu (`index` is the menu slot index).
     Inventory(usize),
 }
@@ -748,6 +750,116 @@ pub fn filter_click(
                 }
             }
         },
+        MenuRegion::Storage(_) => FilterClick::Nothing,
+    }
+}
+
+/// Which of the vest's two menus a use opens (upstream `UVVestItem.use`):
+/// crouching opens the filter menu, standing opens the inventory (storage)
+/// menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VestMenuKind {
+    /// The storage/inventory menu (standing use).
+    Storage,
+    /// The filter menu (crouching use).
+    Filters,
+}
+
+/// The menu a right-click use of a held vest opens, by sneaking state.
+pub fn use_open_kind(sneaking: bool) -> VestMenuKind {
+    if sneaking {
+        VestMenuKind::Filters
+    } else {
+        VestMenuKind::Storage
+    }
+}
+
+/// Rows of the storage menu for a vest tier: one row per bank (upstream opens
+/// one menu type per row count, `INVENTORY_MENU_ONE..FIVE`).
+pub fn storage_menu_rows(banks: u8) -> Option<u8> {
+    filter_menu_rows(banks)
+}
+
+/// The container slot of storage-menu index `index` (0-based over all banks):
+/// the menu shows the storage half, which is the container's first half.
+pub fn storage_menu_global_slot(index: usize, banks: u8) -> Option<usize> {
+    (index < handler_slots(banks)).then_some(index)
+}
+
+/// What one click in the storage menu does. `menu_clicked` moves nothing by
+/// itself; the glue executes this plan with checked counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageClick {
+    /// Nothing moves (unsupported click mode, empty-on-empty, the vest slot).
+    Nothing,
+    /// The cursor holds a vest: upstream `mayPlace` refuses it in a storage
+    /// slot, so nothing moves and the cursor keeps the vest.
+    RejectVestPlacement,
+    /// Take the whole slot stack onto the cursor.
+    PickUp,
+    /// Put the whole cursor stack into the slot (merging if same item).
+    PutDown,
+    /// Exchange the cursor and slot stacks.
+    Swap,
+    /// Take `amount` off the slot onto an empty cursor (right click).
+    PickUpHalf {
+        /// How many items the half-pickup takes (half, rounded up).
+        amount: u32,
+    },
+    /// Place one cursor item into the slot (right click).
+    PlaceOne,
+}
+
+/// Plan one storage-menu click. Storage slots follow upstream
+/// `UVInventoryMenu`'s slot handler: a vest item can never be placed there
+/// (`mayPlace` refuses it); every other stack moves with vanilla pickup
+/// semantics. The player's own inventory slots are vanilla slots, vest
+/// included. Click modes other than plain pickup (shift-click quick-move,
+/// drags) are unsupported here.
+pub fn storage_click(
+    region: MenuRegion,
+    slot: Option<&SlotStack>,
+    cursor: Option<&SlotStack>,
+    right: bool,
+    unsupported_mode: bool,
+) -> StorageClick {
+    if unsupported_mode {
+        return StorageClick::Nothing;
+    }
+    if matches!(region, MenuRegion::Storage(_))
+        && cursor.is_some_and(|carried| is_vest(&carried.item))
+    {
+        return StorageClick::RejectVestPlacement;
+    }
+    match (slot, cursor) {
+        (None, None) => StorageClick::Nothing,
+        (Some(in_slot), None) => {
+            if right {
+                StorageClick::PickUpHalf {
+                    amount: in_slot.count.div_ceil(2),
+                }
+            } else {
+                StorageClick::PickUp
+            }
+        }
+        (None, Some(_)) => {
+            if right {
+                StorageClick::PlaceOne
+            } else {
+                StorageClick::PutDown
+            }
+        }
+        (Some(in_slot), Some(carried)) => {
+            if in_slot.item == carried.item {
+                if right {
+                    StorageClick::PlaceOne
+                } else {
+                    StorageClick::PutDown
+                }
+            } else {
+                StorageClick::Swap
+            }
+        }
     }
 }
 
@@ -1633,6 +1745,99 @@ mod tests {
         assert_eq!(
             filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, true),
             FilterClick::Nothing
+        );
+    }
+
+    #[test]
+    fn storage_menu_rows_and_slots_follow_the_bank_count() {
+        assert_eq!(storage_menu_rows(1), Some(1));
+        assert_eq!(storage_menu_rows(5), Some(5));
+        assert_eq!(storage_menu_rows(0), None);
+        assert_eq!(storage_menu_rows(6), None);
+        // The storage half comes first: menu index == container slot.
+        assert_eq!(storage_menu_global_slot(0, 1), Some(0));
+        assert_eq!(storage_menu_global_slot(8, 1), Some(8));
+        assert_eq!(storage_menu_global_slot(9, 1), None);
+        assert_eq!(storage_menu_global_slot(44, 5), Some(44));
+        assert_eq!(storage_menu_global_slot(45, 5), None);
+    }
+
+    #[test]
+    fn use_opens_storage_standing_and_filters_crouching() {
+        assert_eq!(use_open_kind(false), VestMenuKind::Storage);
+        assert_eq!(use_open_kind(true), VestMenuKind::Filters);
+    }
+
+    #[test]
+    fn storage_clicks_move_stacks_like_vanilla() {
+        let banked = dirt(7);
+        let carried = stone(6);
+        assert_eq!(
+            storage_click(MenuRegion::Storage(0), Some(&banked), None, false, false),
+            StorageClick::PickUp
+        );
+        assert_eq!(
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, false),
+            StorageClick::PutDown
+        );
+        assert_eq!(
+            storage_click(
+                MenuRegion::Storage(0),
+                Some(&banked),
+                Some(&carried),
+                false,
+                false
+            ),
+            StorageClick::Swap
+        );
+        let same = dirt(3);
+        assert_eq!(
+            storage_click(
+                MenuRegion::Storage(0),
+                Some(&banked),
+                Some(&same),
+                false,
+                false
+            ),
+            StorageClick::PutDown
+        );
+        assert_eq!(
+            storage_click(MenuRegion::Storage(0), Some(&banked), None, true, false),
+            StorageClick::PickUpHalf { amount: 4 }
+        );
+        assert_eq!(
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), true, false),
+            StorageClick::PlaceOne
+        );
+        assert_eq!(
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, true),
+            StorageClick::Nothing
+        );
+    }
+
+    #[test]
+    fn a_vest_cursor_is_refused_by_storage_slots_but_not_by_the_inventory() {
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        let banked = dirt(7);
+        assert_eq!(
+            storage_click(MenuRegion::Storage(0), None, Some(&vest), false, false),
+            StorageClick::RejectVestPlacement
+        );
+        assert_eq!(
+            storage_click(
+                MenuRegion::Storage(0),
+                Some(&banked),
+                Some(&vest),
+                true,
+                false
+            ),
+            StorageClick::RejectVestPlacement
+        );
+        // The player's own inventory slots are vanilla slots: a vest may be
+        // put down there (upstream `mayPlace` guards only the vest slots).
+        assert_eq!(
+            storage_click(MenuRegion::Inventory(300), None, Some(&vest), false, false),
+            StorageClick::PutDown
         );
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The pure rules live in [`runtime`] and are unit-tested without the game; [`support`] is the
 //! only module that reads and writes the game's state. The one `impl Hooks` is below.
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{
     ClientHost, Flow, Hooks, HostSide, InputKeyEvent, ItemCraftedEvent, MenuClickedEvent,
@@ -18,15 +18,16 @@ pub mod support;
 #[derive(Default)]
 struct Mod {
     pending: Mutex<support::PendingUpgrades>,
-    /// Open filter menus by (player, window), edited through `menu_clicked`.
-    filters: Mutex<support::FilterMenus>,
+    /// Open vest menus by (player, window), edited through `menu_clicked`;
+    /// shared with the vest items' use part, which opens them.
+    menus: Arc<Mutex<support::OpenMenus>>,
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
     /// Declare the five vest items' filter + storage handlers.
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        support::declare(r);
+        support::declare(r, &self.menus);
     }
 
     /// Register the `/utilityvest` server actions (upstream's keybinds are client-only here).
@@ -40,7 +41,7 @@ impl Hooks for Mod {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> Flow {
-        support::run(host, event, &self.pending, &self.filters)
+        support::run(host, event, &self.pending, &self.menus)
     }
 
     /// A crafting take: when it upgrades a loaded vest, carry its contents
@@ -62,15 +63,15 @@ impl Hooks for Mod {
         support::on_input_key(host, event);
     }
 
-    /// A click in a filter menu this mod opened: execute the pure click plan
+    /// A click in a vest menu this mod opened: execute the pure click plan
     /// (template writes and cursor moves, all checked — see `support`).
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
-        support::on_menu_clicked(host, event, &self.filters);
+        support::on_menu_clicked(host, event, &self.menus);
     }
 
-    /// A filter menu closed: forget it and restore a worn vest to body slot 41.
+    /// A vest menu closed: forget it and restore a worn vest to body slot 41.
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
-        support::on_menu_closed(host, event, &self.filters);
+        support::on_menu_closed(host, event, &self.menus);
     }
 
     /// End of a player's server tick: land any upgrade carry whose taken

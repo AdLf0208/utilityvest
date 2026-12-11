@@ -14,6 +14,11 @@
 # Upstream's Curios body slot, keybinds, radial menu, filter menu and the custom `upgrade` recipe
 # serializer are not expressible at this pin; the deviations are recorded in notes.md.
 #
+# # Screens (0.1.10-0.1.11): the R key opens the filter screen; right-clicking a held vest
+# opens its storage screen standing and its filter screen crouching, over the proven
+# server-built menu surface. Clicks move real stacks against the storage half, and a vest
+# item is refused there as upstream's `mayPlace` refuses it.
+#
 # Tier upgrades (0.1.7) carry the lower vest's storage and filter contents onto the upgraded
 # stack: the `item_crafted` take is heard with the pre-take grid, the contents are remapped
 # (storage keeps its indices, templates move to the upper tier's filter base), and the carry
@@ -27,7 +32,7 @@
 # package. Credit: Satherov <https://github.com/Satherov/Utility-Vest>.
 id = "utilityvest"
 name = "Utility Vest"
-version = "0.1.10"
+version = "0.1.11"
 description = """Utility Vest for Horizon: five wearable vest tiers with separate filter and storage handlers, hotbar save/load, tool quick-select swap and restock. It carries the five items, their recipes and tags, registers both item-container halves, and exposes the wear/store/take/save/load/restock/swap actions through `/utilityvest` commands, with registered keybinds for swap (V), restock (X) and the save/load bank chords (hold Alt or Control and press 1-5). `save` writes match-only templates into the filter handler and leaves the hotbar intact; `take` reads only storage, so no copy can be minted. Every transfer is acting-player-scoped and atomic: the vest acted on must sit in the acting player's own inventory, and a transfer whose destination cannot receive the whole count is refused before anything moves. Tier upgrades carry the lower vest's storage and filter contents onto the upgraded stack. Multiplayer warning: the vest carries its contents on the item stack and its commands stay at permission level 0 as personal convenience, not secure shared storage; restrict those commands at the proxy if your server needs to."""
 authors = ["Satherov", "AdLf0208"]
 api = "0.2"

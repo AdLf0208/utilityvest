@@ -119,7 +119,7 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
 | save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
-| Curios slot / keybinds / radial / filter GUI | partial (0.1.10) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5) and the **filter screen** (R key, click-set template) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`); radial/wheel `blocked(radial-screen)`; inventory screen expressible, not ported; no Curios |
+| Curios slot / keybinds / radial / filter GUI | partial (0.1.11) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template) and the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`); radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
 | `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
 | tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
@@ -303,3 +303,82 @@ stack back out (parsed `ctl screen` slots + `ctl inventory` counts before/after)
 opens the filter screen instead; `SELFTEST=<inventory-screen>` inverts the moved-count
 assertion to `EXIT:1`. The radial stays blocked until a pin grows a mod-owned client screen
 opener — re-check `surface.json` for `set_screen`/`open_screen` handles at the next pin.
+
+## Slice — inventory (storage) screen + use-item open, gap 5 remainder (0.1.11, pin 11cd443)
+
+**Gauge (re-measured, `evidence/utilityvest/inventory-screen-11cd443/gauge.log`).** Upstream
+`UVVestItem.use` (javap): server-side only, `Player.isCrouching()` -> `openFilterMenu` else
+`openInventoryMenu`, titles `container.utilityvest.filters`/`container.utilityvest.utility_vest`;
+`UVInventoryMenu$1.mayPlace` refuses any `UVVestItem` stack in a storage slot. Pin:
+`ItemPart::use_item` exists (per-item part, `UseItemEvent{stack, hand, player}`) and sneaking is
+readable despite not being in the event — `PlayerRef::is_secondary_use_active` (the same read as
+`EntityRef::is_shift_key_down`, proven in buildinggadgets2/evilcraft/functionalstorage).
+`MenusServerHost::open_menu/menu_set_items/close_menu`, `menu_clicked`, `MenuRef::slot_backing`
+all as in 0.1.10. Verdicts: storage screen, use-open branch and `mayPlace` refusal all
+expressible — implemented; gui-key toggle-close/crouch branch still client-side only
+(deviation, unchanged); radial still `blocked(radial-screen)`.
+
+**Implementation.** Runtime: `VestMenuKind::{Storage,Filters}` + `use_open_kind(sneaking)`,
+`storage_menu_rows`/`storage_menu_global_slot` (storage half first: menu index == container
+slot), `MenuRegion::Storage`, `StorageClick` + `storage_click` (vanilla moves; a vest cursor on
+a storage region is `RejectVestPlacement` — nothing moves; vest put-down on the player's own
+inventory slots stays allowed). Glue: one `OpenMenus` map (was filter-only) with a `kind` per
+open menu; `open_vest_menu(kind)` clones the 0.1.10 anchoring/close-restore discipline on the
+storage half (title "Utility Vest"); clicks execute the pure plan in one checked transaction,
+storage writes refresh via `menu_set_items`; `VestUse` `ItemPart` on all five vest items opens
+storage standing / filters crouching from the held stack's right click and answers `Consume`
+only when a menu actually opened. The `/utilityvest filters` command and the R gui key are
+unchanged. Package bumped 0.1.10 -> **0.1.11** when the bytes changed; nothing published here
+(orchestrator appends to PR #1880).
+
+**TDD red -> green.** `inventory-screen-11cd443/unit-red.log`: exit 101, 42 errors (missing
+`storage_menu_rows`/`storage_menu_global_slot`/`use_open_kind`/`VestMenuKind`/`StorageClick`/
+`MenuRegion::Storage`). Green on final bytes: `test result: ok. 51 passed; 0 failed` (was 47),
+clippy `-D warnings` exit 0, `fmt --check` exit 0 (`BUILD_LOCAL=1` for the fmt step only: the
+remote fmt step does not pull formatted sources back, so local application was required; every
+other ladder/e2e step ran with `BUILD_LOCAL` unset, offscreen e2e local by the runner guard).
+
+**In-game proof** (`tools/e2e-inventory.sh`, `--offscreen`, parsed `ctl screen`/`ctl inventory`
+only, no screenshot claimed). Default (`e2e-inventory-default.log`, PASS, `EXIT:0`): held leather
+vest, dirt x7 banked; standing `ctl use-item` opened the storage screen (title `Utility Vest`,
+slot 300 = dirt x7); click stone x6 inventory -> storage slot 301 (inventory 6 -> 0, storage x6,
+conserved); click dirt x7 storage -> inventory (storage 0, inventory 0 -> 7 — with the measured
+one-click cursor-readback sync click); a second vest picked onto the cursor and clicked onto
+empty storage slot 300 was refused (slot stayed empty, vest stayed on the cursor — upstream
+`mayPlace`); close settled dirt 7 / stone 0 loose; crouch-use (`ctl key shift down` + use-item)
+opened the filter screen (title `Filters`). `SELFTEST=inventory-screen`
+(`e2e-inventory-selftest.log`): `FAIL: SELFTEST: the stone click-move conserved stone
+(inventory 0, storage slot 301 x6), expected the inverted assertion (stone still loose) to
+hold`, `EXIT:1`. Prior legs green on the same bytes: filter screen default + `SELFTEST=screen`
+inverted, restock-key default + inverted, swap-key (keys) default + inverted, atomic default +
+inverted, upgrade default + inverted.
+
+**Package.** `ports/utilityvest/utilityvest.hmod` — **76,622 bytes**, SHA-256
+`f9d7a466d9d7eb6324a0d8df69b0859e49bcba942428287c49ca6ec1082520a5` (43 entries, no packed
+`Cargo.lock`; build x2 byte-identical). `cargo horizon-mod check` exit 0, `fits --build
+11cd443…` exit 0 ("11cd443 made for"), `verify-sdk-package.py` 1/1. Publishable: **yes** —
+LGPL-3.0-only rank 1 with the complete corresponding source in the package (not published in
+this slice).
+
+## Next slice
+
+**Family:** menu quick-move (shift-click) between the player's inventory and the vest's halves
+— the last unsupported click mode in both menus (`storage_click`/`filter_click` currently
+answer `Nothing` for `mode != 0`; upstream `UVInventoryMenu.quickMoveStack` moves stacks
+between the player and storage sides).
+
+**Exact gap line:** coverage row "Curios slot / keybinds / radial / filter GUI" remainder —
+shift-click/drag modes move nothing in the 0.1.10/0.1.11 screens; radial/wheel stay
+`blocked(radial-screen)` and the gui-key toggle-close stays a recorded deviation until a pin
+grows a client screen reader.
+
+**Why it fits the tier:** `machines` tier is menus/screens; both screens and their click plans
+exist, so quick-move is the same shape (a pure plan branch + checked moves against the storage
+half, vest items refused by the same `mayPlace` rule).
+
+**In-game assertion that proves it:** in the storage screen, shift-click a loose stone stack in
+the inventory and assert (parsed `ctl screen` + `ctl inventory`) it lands whole in the first
+storage slot with counts conserved; shift-click a banked stack back out; shift-click a vest in
+storage-side slots and assert refusal; `SELFTEST=inventory-quickmove` inverts the moved-count
+assertion to `EXIT:1`. Re-check at the next pin whether a mod-owned client screen opener landed
+(would unblock the radial).

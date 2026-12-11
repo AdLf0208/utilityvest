@@ -11,23 +11,25 @@
 //! (recorded as a deviation in `notes.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{
     ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host,
-    HostTransaction, ItemPlace, ItemResource, ItemStack, KeyRegistration, MenuClickedEvent,
-    MenuClosedEvent, MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar,
-    RunModCommandEvent, ServerHost, Text, Transaction, backend_of,
+    HostSide, HostTransaction, InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack,
+    KeyRegistration, MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotBacking, PlayerRef,
+    RegisterCommandsEvent, Registrar, RunModCommandEvent, ServerHost, Text, Transaction,
+    UseItemEvent, backend_of,
 };
 
 use crate::runtime::{
     BANKS, FilterClick, GUI_KEY_DEFAULT, GUI_KEY_ID, HOTBAR_SLOTS, LOAD_KEY_DEFAULT, LOAD_KEY_ID,
     MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT, SAVE_KEY_ID,
-    SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, VEST_IDS, binding_presses, can_receive,
-    container_slot_count, filter_click, filter_ids_of, filter_menu_global_slot, filter_menu_rows,
-    gui_key_command, is_vest, load_plan, restock_key_command, restock_plan, save_load_key_command,
-    save_plan, slots_for, storage_half_of, swap_index, swap_key_command, swap_key_presses,
-    upgrade_carry, upgrade_tier,
+    SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
+    binding_presses, can_receive, container_slot_count, filter_click, filter_ids_of,
+    filter_menu_global_slot, filter_menu_rows, gui_key_command, is_vest, load_plan,
+    restock_key_command, restock_plan, save_load_key_command, save_plan, slots_for, storage_click,
+    storage_half_of, storage_menu_global_slot, storage_menu_rows, swap_index, swap_key_command,
+    swap_key_presses, upgrade_carry, upgrade_tier, use_open_kind,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
@@ -37,10 +39,18 @@ const BODY_SLOT: u32 = 41;
 /// copied from upstream `UVRegistry`'s `maxBanks` (1 to 5). The pin registers one item
 /// container provider per item and the game reads its first slot count, so the two
 /// upstream `ComponentItemHandler`s are two disjoint halves of that one registration.
-pub fn declare(r: &mut dyn Registrar) {
+pub fn declare(r: &mut dyn Registrar, menus: &Arc<Mutex<OpenMenus>>) {
     for id in VEST_IDS {
         let key = r.item_key(id);
         r.item_container(&key, move |_: &dyn Host| container_slot_count(id));
+        // Upstream `UVVestItem.use`: a right click with a held vest opens its
+        // storage menu standing, its filter menu crouching (see [`VestUse`]).
+        r.item_part(
+            key,
+            VestUse {
+                menus: Arc::clone(menus),
+            },
+        );
     }
     // The radial quick-select's server action as a registered keybind (pin 11cd443:
     // `Registrar::register_key_mapping` + `ClientHost::send_chat` reach the proven
@@ -197,7 +207,7 @@ pub fn run(
     host: &mut dyn ServerHost,
     event: &mut RunModCommandEvent<'_>,
     pending: &Mutex<PendingUpgrades>,
-    filters: &Mutex<FilterMenus>,
+    menus: &Mutex<OpenMenus>,
 ) -> Flow {
     let words = command_words(event.command);
     if words.first().map(String::as_str) != Some("utilityvest") {
@@ -234,7 +244,7 @@ pub fn run(
         ("load", bank) if bank > 0 => load(host, player, bank as u8),
         ("restock", _) => restock(host, player),
         ("swap", slot) if slot == -1 || slot >= 0 => swap(host, player, usize::try_from(slot).ok()),
-        ("filters", _) => open_filter_menu(host, player, filters),
+        ("filters", _) => open_vest_menu(host, player, menus, VestMenuKind::Filters),
         _ => return Flow::Continue,
     };
     let _ = player.tell(host, Text::literal(answer));
@@ -1241,44 +1251,84 @@ pub fn on_item_crafted(
     });
 }
 
-/// One open filter menu: the vest it edits (an anchored worn vest stays in its
+/// One open vest menu: the vest it edits (an anchored worn vest stays in its
 /// anchor slot for the menu's whole life — see [`on_menu_closed`]).
 #[derive(Clone)]
-pub struct OpenFilter {
+pub struct OpenVestMenu {
     /// The vest's place (`PlayerSlot`; the anchor slot while worn).
     vest: ItemPlace,
     /// The main-inventory anchor while the vest is worn, restored on close.
     anchor: Option<u32>,
-    /// The vest tier's bank count (menu shows `banks * 9` filter slots).
+    /// The vest tier's bank count (menu shows `banks * 9` slots of its half).
     banks: u8,
+    /// Which half this menu edits: filter templates or real storage stacks.
+    kind: VestMenuKind,
 }
 
-/// Open filter menus by `(player uuid, window)`; `menu_clicked` moves nothing
+/// Open vest menus by `(player uuid, window)`; `menu_clicked` moves nothing
 /// itself, so this map is how a click finds its vest again.
-pub type FilterMenus = BTreeMap<(u128, i32), OpenFilter>;
+pub type OpenMenus = BTreeMap<(u128, i32), OpenVestMenu>;
 
-/// The menu's items: the vest's whole filter half as real stacks.
-fn filter_menu_items(
+/// The vest item's own part: upstream `UVVestItem.use` — a right click with a
+/// held vest opens the storage menu standing and the filter menu crouching,
+/// on the server only (`Player.isCrouching` read through the pin's
+/// `is_secondary_use_active`). A consuming answer means the use took the
+/// click; anything else leaves it to the game.
+pub struct VestUse {
+    /// The open-menu registry shared with the mod's `Hooks` (see `lib.rs`).
+    pub menus: Arc<Mutex<OpenMenus>>,
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for VestUse {
+    fn use_item(&self, host: HostSide, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
+        let player = host.player(event.player)?;
+        if !is_vest(&event.stack.item().id(&*host)) {
+            return None;
+        }
+        let sneaking = player.is_secondary_use_active(&*host).unwrap_or(false);
+        let answer = open_vest_menu(host, player, &self.menus, use_open_kind(sneaking));
+        answer
+            .contains("opened")
+            .then_some(InteractionResult::Consume)
+    }
+}
+
+/// The container slot menu index `index` shows for `kind`'s half.
+fn half_global_slot(kind: VestMenuKind, index: usize, banks: u8) -> Option<usize> {
+    match kind {
+        VestMenuKind::Filters => filter_menu_global_slot(index, banks),
+        VestMenuKind::Storage => storage_menu_global_slot(index, banks),
+    }
+}
+
+/// The menu's items: the vest's half for `kind` as real stacks.
+fn vest_menu_items(
     host: &mut dyn ServerHost,
     place: &ItemPlace,
     banks: u8,
+    kind: VestMenuKind,
 ) -> Vec<Option<ItemStack>> {
     (0..usize::from(banks) * HOTBAR_SLOTS)
         .map(|index| {
-            filter_menu_global_slot(index, banks).and_then(|global| nest(place, global).stack(host))
+            half_global_slot(kind, index, banks).and_then(|global| nest(place, global).stack(host))
         })
         .collect()
 }
 
-/// Open the filter menu for the acting player's vest (upstream's filter menu:
-/// every filter slot of the tier, titled "Filters", templates shown as stored).
-/// A worn vest is anchored exactly as `save`/`restock` anchor it, but the
-/// anchor is *kept* until the menu closes ([`on_menu_closed`]); every failure
-/// path after anchoring restores the worn vest before answering.
-pub fn open_filter_menu(
+/// Open `kind`'s menu for the acting player's vest (upstream's menus: every
+/// slot of the half, titled "Filters" or "Utility Vest"). A worn vest is
+/// anchored exactly as `save`/`restock` anchor it, but the anchor is *kept*
+/// until the menu closes ([`on_menu_closed`]); every failure path after
+/// anchoring restores the worn vest before answering.
+pub fn open_vest_menu(
     host: &mut dyn ServerHost,
     player: PlayerRef,
-    menus: &Mutex<FilterMenus>,
+    menus: &Mutex<OpenMenus>,
+    kind: VestMenuKind,
 ) -> String {
     let Some((place, anchor)) = placed_vest(host, player) else {
         return "hold a vest".to_owned();
@@ -1287,7 +1337,11 @@ pub fn open_filter_menu(
         finish_worn(host, player, anchor);
         return "hold a vest".to_owned();
     };
-    let Some(rows) = filter_menu_rows(banks) else {
+    let rows = match kind {
+        VestMenuKind::Filters => filter_menu_rows(banks),
+        VestMenuKind::Storage => storage_menu_rows(banks),
+    };
+    let Some(rows) = rows else {
         finish_worn(host, player, anchor);
         return "hold a vest".to_owned();
     };
@@ -1295,12 +1349,16 @@ pub fn open_filter_menu(
         finish_worn(host, player, anchor);
         return "unavailable player".to_owned();
     }
-    let items = filter_menu_items(host, &place, banks);
+    let items = vest_menu_items(host, &place, banks, kind);
+    let title = match kind {
+        VestMenuKind::Filters => "Filters",
+        VestMenuKind::Storage => "Utility Vest",
+    };
     let window = host
         .open_menu(
             player.uuid(),
             rows,
-            Text::literal("Filters"),
+            Text::literal(title),
             items,
             MenuReplace::CloseFirst,
         )
@@ -1308,31 +1366,37 @@ pub fn open_filter_menu(
         .flatten();
     let Some(window) = window else {
         finish_worn(host, player, anchor);
-        return "filter menu failed to open".to_owned();
+        return format!("{title} menu failed to open");
     };
     menus
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(
             (player.uuid(), window),
-            OpenFilter {
+            OpenVestMenu {
                 vest: place,
                 anchor,
                 banks,
+                kind,
             },
         );
-    format!("filter menu opened for {id}")
+    let label = match kind {
+        VestMenuKind::Filters => "filter",
+        VestMenuKind::Storage => "storage",
+    };
+    format!("{label} menu opened for {id}")
 }
 
-/// Re-show the vest's filter half in its open menu (after a template write).
-fn refresh_filter_menu(
+/// Re-show the vest's half in its open menu (after a write to it).
+fn refresh_vest_menu(
     host: &mut dyn ServerHost,
     uuid: u128,
     window: i32,
     place: &ItemPlace,
     banks: u8,
+    kind: VestMenuKind,
 ) {
-    let items = filter_menu_items(host, place, banks);
+    let items = vest_menu_items(host, place, banks, kind);
     let _ = host.menu_set_items(uuid, window, items);
 }
 
@@ -1345,7 +1409,7 @@ fn refresh_filter_menu(
 pub fn on_menu_clicked(
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
-    menus: &Mutex<FilterMenus>,
+    menus: &Mutex<OpenMenus>,
 ) {
     let open = {
         let guard = menus
@@ -1368,7 +1432,10 @@ pub fn on_menu_clicked(
     let backing = menu.slot_backing(host, menu_slot);
     let region = match backing {
         Some(MenuSlotBacking::Native(index)) if index < usize::from(open.banks) * HOTBAR_SLOTS => {
-            MenuRegion::Filter(index)
+            match open.kind {
+                VestMenuKind::Filters => MenuRegion::Filter(index),
+                VestMenuKind::Storage => MenuRegion::Storage(index),
+            }
         }
         Some(MenuSlotBacking::Player(index)) => {
             let ItemPlace::PlayerSlot {
@@ -1401,6 +1468,14 @@ pub fn on_menu_clicked(
                 nest(&open.vest, global),
             )
         }
+        MenuRegion::Storage(index) => {
+            let global = storage_menu_global_slot(index, open.banks);
+            let Some(global) = global else { return };
+            (
+                nest(&open.vest, global).stack(host),
+                nest(&open.vest, global),
+            )
+        }
         MenuRegion::Inventory(index) => {
             let place = ItemPlace::MenuSlot { menu, slot: index };
             (place.stack(host), place)
@@ -1408,6 +1483,48 @@ pub fn on_menu_clicked(
     };
     let slot_plain = plain_of(&*host, &slot_stack);
     let cursor_plain = plain_of(&*host, &cursor);
+    if open.kind == VestMenuKind::Storage {
+        // Storage menu: real stacks move between the cursor and the vest's
+        // storage half. `RejectVestPlacement` is upstream's `mayPlace`: a
+        // vest coming from the cursor is refused and nothing moves.
+        let plan = storage_click(
+            region,
+            slot_plain.as_ref(),
+            cursor_plain.as_ref(),
+            event.button == 1,
+            event.mode != 0,
+        );
+        let move_plan = match plan {
+            StorageClick::Nothing | StorageClick::RejectVestPlacement => return,
+            StorageClick::PickUp => MovePlan::PickUp,
+            StorageClick::PutDown => MovePlan::PutDown,
+            StorageClick::Swap => MovePlan::Swap,
+            StorageClick::PickUpHalf { amount } => MovePlan::PickUpHalf(amount),
+            StorageClick::PlaceOne => MovePlan::PlaceOne,
+        };
+        if !player_available(host, player) {
+            return;
+        }
+        let moved = execute_cursor_move(
+            host,
+            &slot_place,
+            &cursor_place,
+            &slot_stack,
+            &cursor,
+            move_plan,
+        );
+        if moved && matches!(region, MenuRegion::Storage(_)) {
+            refresh_vest_menu(
+                host,
+                event.uuid,
+                event.window,
+                &open.vest,
+                open.banks,
+                VestMenuKind::Storage,
+            );
+        }
+        return;
+    }
     let plan = filter_click(
         region,
         slot_plain.as_ref(),
@@ -1448,7 +1565,14 @@ pub fn on_menu_clicked(
                 }
             });
             if placed.is_ok() {
-                refresh_filter_menu(host, event.uuid, event.window, &open.vest, open.banks);
+                refresh_vest_menu(
+                    host,
+                    event.uuid,
+                    event.window,
+                    &open.vest,
+                    open.banks,
+                    VestMenuKind::Filters,
+                );
             }
         }
         FilterClick::ClearTemplate { filter_index } => {
@@ -1469,7 +1593,14 @@ pub fn on_menu_clicked(
                 }
             });
             if cleared.is_ok() {
-                refresh_filter_menu(host, event.uuid, event.window, &open.vest, open.banks);
+                refresh_vest_menu(
+                    host,
+                    event.uuid,
+                    event.window,
+                    &open.vest,
+                    open.banks,
+                    VestMenuKind::Filters,
+                );
             }
         }
         FilterClick::PickUp
@@ -1477,47 +1608,80 @@ pub fn on_menu_clicked(
         | FilterClick::Swap
         | FilterClick::PickUpHalf { .. }
         | FilterClick::PlaceOne => {
-            let from = &slot_place;
-            let to = &cursor_place;
             if !player_available(host, player) {
                 return;
             }
-            let result = host.transaction(|host, tx| {
-                let moved = match plan {
-                    FilterClick::PickUp => slot_stack.as_ref().is_some_and(|stack| {
-                        move_checked(host, tx, from, to, stack, stack.count())
-                    }),
-                    FilterClick::PutDown => cursor.as_ref().is_some_and(|stack| {
-                        let placed = from.insert(host, tx, &ItemResource::of(stack), stack.count());
-                        placed > 0
-                            && to.extract(host, tx, &ItemResource::of(stack), placed) == placed
-                    }),
-                    FilterClick::Swap => {
-                        let (Some(in_slot), Some(carried)) = (&slot_stack, &cursor) else {
-                            return Err(());
-                        };
-                        let slot_resource = ItemResource::of(in_slot);
-                        let carried_resource = ItemResource::of(carried);
-                        from.extract(host, tx, &slot_resource, in_slot.count()) == in_slot.count()
-                            && from.insert(host, tx, &carried_resource, carried.count())
-                                == carried.count()
-                            && to.insert(host, tx, &slot_resource, in_slot.count())
-                                == in_slot.count()
-                    }
-                    FilterClick::PickUpHalf { amount } => slot_stack
-                        .as_ref()
-                        .is_some_and(|stack| move_checked(host, tx, from, to, stack, amount)),
-                    FilterClick::PlaceOne => cursor.as_ref().is_some_and(|stack| {
-                        let placed = from.insert(host, tx, &ItemResource::of(stack), 1);
-                        placed == 1 && to.extract(host, tx, &ItemResource::of(stack), 1) == 1
-                    }),
-                    _ => false,
-                };
-                if moved { Ok::<(), ()>(()) } else { Err(()) }
-            });
-            let _ = result;
+            let move_plan = match plan {
+                FilterClick::PickUp => MovePlan::PickUp,
+                FilterClick::PutDown => MovePlan::PutDown,
+                FilterClick::Swap => MovePlan::Swap,
+                FilterClick::PickUpHalf { amount } => MovePlan::PickUpHalf(amount),
+                FilterClick::PlaceOne => MovePlan::PlaceOne,
+                _ => return,
+            };
+            let _ = execute_cursor_move(
+                host,
+                &slot_place,
+                &cursor_place,
+                &slot_stack,
+                &cursor,
+                move_plan,
+            );
         }
     }
+}
+
+/// One cursor<->slot move both menu kinds share (vanilla pickup semantics).
+#[derive(Clone, Copy)]
+enum MovePlan {
+    PickUp,
+    PutDown,
+    Swap,
+    PickUpHalf(u32),
+    PlaceOne,
+}
+
+/// Execute one cursor move in a single transaction with checked counts.
+/// Answers whether anything moved (a partial `PutDown` still counts: the
+/// cursor keeps the remainder, as vanilla does).
+fn execute_cursor_move(
+    host: &mut dyn ServerHost,
+    from: &ItemPlace,
+    to: &ItemPlace,
+    slot_stack: &Option<ItemStack>,
+    cursor: &Option<ItemStack>,
+    plan: MovePlan,
+) -> bool {
+    let result = host.transaction(|host, tx| {
+        let moved = match plan {
+            MovePlan::PickUp => slot_stack
+                .as_ref()
+                .is_some_and(|stack| move_checked(host, tx, from, to, stack, stack.count())),
+            MovePlan::PutDown => cursor.as_ref().is_some_and(|stack| {
+                let placed = from.insert(host, tx, &ItemResource::of(stack), stack.count());
+                placed > 0 && to.extract(host, tx, &ItemResource::of(stack), placed) == placed
+            }),
+            MovePlan::Swap => {
+                let (Some(in_slot), Some(carried)) = (slot_stack, cursor) else {
+                    return Err(());
+                };
+                let slot_resource = ItemResource::of(in_slot);
+                let carried_resource = ItemResource::of(carried);
+                from.extract(host, tx, &slot_resource, in_slot.count()) == in_slot.count()
+                    && from.insert(host, tx, &carried_resource, carried.count()) == carried.count()
+                    && to.insert(host, tx, &slot_resource, in_slot.count()) == in_slot.count()
+            }
+            MovePlan::PickUpHalf(amount) => slot_stack
+                .as_ref()
+                .is_some_and(|stack| move_checked(host, tx, from, to, stack, amount)),
+            MovePlan::PlaceOne => cursor.as_ref().is_some_and(|stack| {
+                let placed = from.insert(host, tx, &ItemResource::of(stack), 1);
+                placed == 1 && to.extract(host, tx, &ItemResource::of(stack), 1) == 1
+            }),
+        };
+        if moved { Ok::<(), ()>(()) } else { Err(()) }
+    });
+    result.is_ok()
 }
 
 /// Move `count` of `stack`'s resource `from` -> `to`, both counts checked.
@@ -1542,7 +1706,7 @@ fn move_checked(
 pub fn on_menu_closed(
     host: &mut dyn ServerHost,
     event: &MenuClosedEvent,
-    menus: &Mutex<FilterMenus>,
+    menus: &Mutex<OpenMenus>,
 ) {
     let removed = menus
         .lock()
