@@ -119,7 +119,7 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
 | save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
-| Curios slot / keybinds / radial / filter GUI | partial (0.1.11) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template) and the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`); radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
+| Curios slot / keybinds / radial / filter GUI | partial (0.1.12) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template), the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) and **menu quick-move** (shift-click both directions in storage, vest refused; filter menu moves nothing but clears a template) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`, `tools/e2e-quickmove.sh`); remaining click modes 2/3/4/5/6 move nothing; radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
 | `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
 | tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
@@ -360,25 +360,96 @@ inverted, upgrade default + inverted.
 LGPL-3.0-only rank 1 with the complete corresponding source in the package (not published in
 this slice).
 
+## Slice — menu quick-move (shift-click), gap 5 remainder (0.1.12, pin 11cd443)
+
+**Gauge (re-measured, `evidence/utilityvest/quickmove-11cd443/gauge.log`).** Pin gate PASS:
+`menu_clicked`'s `mode` is the ClickType id (`crates/horizon-mod-vocab/src/hooks/menu_clicked.rs:8`;
+`native_quick_move.rs:11` names `QUICK_MOVE = 1`; `container_click.rs:9` lists the ids), and
+`ctl click-slot SLOT [right] [shift]` sends it. Upstream derived from the jar (javap dumps
+`uv-invmenu.txt`/`uv-filtermenu.txt` in the same evidence dir, no code copied):
+`UVInventoryMenu.quickMoveStack` returns `EMPTY` for an out-of-range/empty slot and for a
+`UVVestItem` source; from the player side it tries storage slots `0..rows*9` forward, from
+the storage side the player slots after `rows*9` forward — each destination once, in menu
+order, `insertItem` remainder semantics (merge into a same-item stack, else fill an empty
+slot), then extracts exactly what moved. `UVFilterMenu.quickMoveStack` returns `EMPTY`
+unconditionally, and its `clicked()` default branch (any mode other than SWAP/PICKUP/
+PICKUP_ALL) clears a filter slot's template.
+
+**Implementation.** Runtime: `QUICK_MOVE_MODE`/`is_quick_move`, `QuickMove` +
+`quick_move_plan` (vest or empty source plans nothing; destinations tried once each in
+order, merges before fills per slot order, counts conserved), a `StorageClick::QuickMove`
+branch in `storage_click` (mode 1, non-vest non-empty slot; cursor untouched) and the
+measured filter branch in `filter_click` (mode 1: filter slot with a template ->
+`ClearTemplate`, everything else `Nothing`). Glue: `execute_quick_move` in `support.rs`
+plans with the pure function and executes every move through the same checked,
+acting-player-scoped transaction as cursor moves. All other modes (2/3/4/5/6) still answer
+`Nothing`, as before. Package bumped 0.1.11 -> **0.1.12**; nothing published here
+(orchestrator appends to PR #1880).
+
+**TDD red -> green.** `quickmove-11cd443/unit-red.log`: exit 101 — `QUICK_MOVE_MODE`,
+`is_quick_move`, `QuickMove`, `quick_move_plan` not found (feature missing, as intended).
+Green on final bytes: `test result: ok. 57 passed; 0 failed` (was 51), clippy `-D warnings`
+exit 0, `fmt --check` exit 0 (`BUILD_LOCAL=1` for the fmt step only, and for the launcher
+game build — both truly required, as in prior slices; every other step ran with
+`BUILD_LOCAL` unset, offscreen e2e local by the runner guard). Respawn note: the first
+agent's fmt leg died on a wrong-working-directory command; re-verified clean on the final
+tree. Its first 0.1.12 build (81,444 B, sha `97870e83…`) packed a builder probe
+`Cargo.lock` (44 entries); the lock was removed and the package rebuilt ×2 byte-identical
+at 43 entries (the sdk-brief R10 procedure) — sources unchanged by that step.
+
+**In-game proof** (`tools/e2e-quickmove.sh`, `--offscreen`, parsed `ctl screen`/
+`ctl inventory` only, no screenshot claimed). Default (`e2e-quickmove-default.log`, PASS,
+`EXIT:0`): held leather vest, dirt x7 banked; standing use opened the storage screen;
+shift-click loose stone x6 -> landed whole in the first free storage slot 301 (inventory
+6 -> 0, conserved); shift-click banked dirt x7 back out (storage 0, inventory 0 -> 7); a
+second vest shift-clicked in the inventory was refused whole (0 vests in storage, count
+unchanged — measured under the open menu, where `ctl inventory` also counts the anchored
+held vest, so the script asserts before/after equality, not an absolute). Filter screen
+(crouch-use): shift-clicking loose dirt moved nothing and wrote no template
+(`quickMoveStack` EMPTY); a click-set dirt x1 template was then cleared by shift-clicking
+its filter slot, dirt still 7 loose. `SELFTEST=inventory-quickmove`
+(`e2e-quickmove-selftest.log`): `FAIL: SELFTEST: the stone shift-click conserved stone
+(inventory 0, first free storage slot 301 x6), expected the inverted assertion (stone
+still loose) to hold`, `EXIT:1`. Prior legs green on the same launcher-built game bytes:
+inventory/use (`e2e-inventory-default.log` PASS + `SELFTEST=inventory-screen` inverted),
+filter screen (`e2e-screen-default.log` PASS + `SELFTEST=screen` inverted), swap keys
+(`e2e-keys-default.log` PASS + `SELFTEST=keys` inverted), restock keys
+(`e2e-restock-default.log` PASS + `SELFTEST=restock-key` inverted), atomic
+(`e2e-atomic-default.log` PASS + `SELFTEST=atomic` inverted), upgrade
+(`e2e-upgrade-default.log` PASS + `SELFTEST=upgrade` inverted) — all logs in
+`evidence/utilityvest/quickmove-11cd443/`.
+
+**Package.** `ports/utilityvest/utilityvest.hmod` — **79,134 bytes**, SHA-256
+`085e96a298db6baddb461b55ed0c107632db06dc257a7a2eec2826fd70448ed3` (43 entries, no packed
+`Cargo.lock`; build ×2 byte-identical; packed files byte-identical to the tree).
+`cargo horizon-mod check` exit 0, `fits --build 11cd443…` exit 0 ("11cd443 made for"),
+`verify-sdk-package.py` 1/1, launcher native-build `Compiling utilityvest (1 of 1)`.
+Publishable: **yes** — LGPL-3.0-only rank 1 with the complete corresponding source in the
+package (not published in this slice).
+
 ## Next slice
 
-**Family:** menu quick-move (shift-click) between the player's inventory and the vest's halves
-— the last unsupported click mode in both menus (`storage_click`/`filter_click` currently
-answer `Nothing` for `mode != 0`; upstream `UVInventoryMenu.quickMoveStack` moves stacks
-between the player and storage sides).
+**Family:** the remaining vanilla click modes in both vest menus (SWAP=2 hotbar-swap,
+THROW=4, PICKUP_ALL=6, drag/QUICK_CRAFT=5, CLONE=3) — `storage_click`/`filter_click` still
+answer `Nothing` for every mode except 0 (pickup) and 1 (quick-move, 0.1.12); upstream's
+`UVVestMenu.clicked` special-cases only filter slots, so the rest is vanilla `clicked`
+semantics over the same checked moves.
 
 **Exact gap line:** coverage row "Curios slot / keybinds / radial / filter GUI" remainder —
-shift-click/drag modes move nothing in the 0.1.10/0.1.11 screens; radial/wheel stay
+modes 2/3/4/5/6 move nothing in the 0.1.12 screens; radial/wheel stay
 `blocked(radial-screen)` and the gui-key toggle-close stays a recorded deviation until a pin
 grows a client screen reader.
 
-**Why it fits the tier:** `machines` tier is menus/screens; both screens and their click plans
-exist, so quick-move is the same shape (a pure plan branch + checked moves against the storage
-half, vest items refused by the same `mayPlace` rule).
+**Why it fits the tier:** `machines` tier is menus/screens; both screens, click plans and the
+checked-move execution exist, so each remaining mode is the same shape (a pure plan branch +
+checked moves, vest placement refused by the same `mayPlace` rule). Gate first on
+`horizon-ctl click-slot` expressibility for each mode (it sends left/right/shift today): a
+mode the control client cannot send is `blocked(ctl-click-mode)` with grep evidence, not a
+guess — implement only the modes that can be both sent and parsed back.
 
-**In-game assertion that proves it:** in the storage screen, shift-click a loose stone stack in
-the inventory and assert (parsed `ctl screen` + `ctl inventory`) it lands whole in the first
-storage slot with counts conserved; shift-click a banked stack back out; shift-click a vest in
-storage-side slots and assert refusal; `SELFTEST=inventory-quickmove` inverts the moved-count
-assertion to `EXIT:1`. Re-check at the next pin whether a mod-owned client screen opener landed
-(would unblock the radial).
+**In-game assertion that proves it:** for each newly supported mode, drive it in the storage
+screen with parsed `ctl screen`/`ctl inventory` (e.g. number-key SWAP exchanges the clicked
+storage slot with the named hotbar slot, counts conserved both ways; THROW drops exactly the
+clicked stack to ground entities; vest targets refused), with a `SELFTEST=<mode>` leg
+inverting the moved-count assertion to `EXIT:1`. Re-check at the next pin whether a
+mod-owned client screen opener landed (would unblock the radial).

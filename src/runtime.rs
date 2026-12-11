@@ -649,6 +649,62 @@ pub fn filter_menu_global_slot(index: usize, banks: u8) -> Option<usize> {
     (index < handler_slots(banks)).then_some(handler_slots(banks) + index)
 }
 
+/// `ClickType.QUICK_MOVE`'s id in `menu_clicked`'s `mode` (shift-click):
+/// the pin names it at `native_quick_move.rs:11` ("ClickType.QUICK_MOVE's
+/// id in ServerboundContainerClickPacket").
+pub const QUICK_MOVE_MODE: i32 = 1;
+
+/// Whether a `menu_clicked` mode is a shift-click quick-move.
+pub fn is_quick_move(mode: i32) -> bool {
+    mode == QUICK_MOVE_MODE
+}
+
+/// One destination of a planned quick-move: put `count` into destination
+/// index `dest` (an index into the destination list the caller supplies,
+/// in menu order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickMove {
+    pub dest: usize,
+    pub count: u32,
+}
+
+/// Plan upstream `UVInventoryMenu.quickMoveStack`'s destination loop: each
+/// destination slot is tried once, in the given (menu) order — a same-item
+/// stack merges up to [`MAX_STACK`], an empty slot takes a full remainder,
+/// any other stack is skipped (NeoForge `insertItem` remainder semantics).
+/// A vest source moves nothing (upstream returns `EMPTY` before the loop),
+/// as does an empty source. Counts are conserved: the moves sum to at most
+/// the source count, and what is left stays in the clicked slot.
+pub fn quick_move_plan(
+    source: Option<&SlotStack>,
+    destinations: &[Option<SlotStack>],
+) -> Vec<QuickMove> {
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    if source.count == 0 || is_vest(&source.item) {
+        return Vec::new();
+    }
+    let mut remaining = source.count;
+    let mut moves = Vec::new();
+    for (dest, held) in destinations.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let room = match held {
+            None => MAX_STACK,
+            Some(held) if held.item == source.item => MAX_STACK.saturating_sub(held.count),
+            Some(_) => 0,
+        };
+        let take = remaining.min(room);
+        if take > 0 {
+            moves.push(QuickMove { dest, count: take });
+            remaining -= take;
+        }
+    }
+    moves
+}
+
 /// Which part of the filter menu a click landed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuRegion {
@@ -697,16 +753,28 @@ pub enum FilterClick {
 /// a carried stack copies one item into the slot unconsumed, a vest is
 /// rejected, and an empty cursor clears the template. Inventory slots follow
 /// vanilla pickup semantics (left: whole/swap; right: one/half), which the
-/// player needs to load the cursor in the first place. Click modes other
-/// than plain pickup (shift-click quick-move, drags) are unsupported here.
+/// player needs to load the cursor in the first place. `mode` is the click's
+/// `ClickType` id: only plain pickup (0) moves stacks here, plus shift-click
+/// (1), whose upstream behaviour in this menu is measured — `quickMoveStack`
+/// returns `EMPTY` (nothing moves between the halves) and `clicked`'s
+/// default branch clears a filter slot's template. Drags and every other
+/// mode move nothing.
 pub fn filter_click(
     region: MenuRegion,
     slot: Option<&SlotStack>,
     cursor: Option<&SlotStack>,
     right: bool,
-    unsupported_mode: bool,
+    mode: i32,
 ) -> FilterClick {
-    if unsupported_mode {
+    if is_quick_move(mode) {
+        return match region {
+            MenuRegion::Filter(index) if slot.is_some() => FilterClick::ClearTemplate {
+                filter_index: index,
+            },
+            _ => FilterClick::Nothing,
+        };
+    }
+    if mode != 0 {
         return FilterClick::Nothing;
     }
     match region {
@@ -808,22 +876,36 @@ pub enum StorageClick {
     },
     /// Place one cursor item into the slot (right click).
     PlaceOne,
+    /// Shift-click: move the clicked slot's whole stack toward the other
+    /// side of the menu (upstream `UVInventoryMenu.quickMoveStack`). The
+    /// caller plans the destinations with [`quick_move_plan`] and executes
+    /// the moves checked; the cursor is not involved.
+    QuickMove,
 }
 
 /// Plan one storage-menu click. Storage slots follow upstream
 /// `UVInventoryMenu`'s slot handler: a vest item can never be placed there
 /// (`mayPlace` refuses it); every other stack moves with vanilla pickup
 /// semantics. The player's own inventory slots are vanilla slots, vest
-/// included. Click modes other than plain pickup (shift-click quick-move,
-/// drags) are unsupported here.
+/// included. `mode` is the click's `ClickType` id: plain pickup (0) is the
+/// vanilla cursor move above, shift-click (1) plans a [`quick_move_plan`]
+/// toward the other side (a vest source is refused whole, as upstream
+/// returns `EMPTY` for it), and every other mode (drags included) moves
+/// nothing.
 pub fn storage_click(
     region: MenuRegion,
     slot: Option<&SlotStack>,
     cursor: Option<&SlotStack>,
     right: bool,
-    unsupported_mode: bool,
+    mode: i32,
 ) -> StorageClick {
-    if unsupported_mode {
+    if is_quick_move(mode) {
+        return match slot {
+            Some(stack) if !is_vest(&stack.item) && stack.count > 0 => StorageClick::QuickMove,
+            _ => StorageClick::Nothing,
+        };
+    }
+    if mode != 0 {
         return StorageClick::Nothing;
     }
     if matches!(region, MenuRegion::Storage(_))
@@ -1637,18 +1719,12 @@ mod tests {
     fn a_carried_stack_copies_one_template_into_a_filter_slot() {
         let cursor = dirt(5);
         assert_eq!(
-            filter_click(MenuRegion::Filter(0), None, Some(&cursor), false, false),
+            filter_click(MenuRegion::Filter(0), None, Some(&cursor), false, 0),
             FilterClick::SetTemplate { filter_index: 0 }
         );
         let filled = stone(1);
         assert_eq!(
-            filter_click(
-                MenuRegion::Filter(3),
-                Some(&filled),
-                Some(&cursor),
-                true,
-                false
-            ),
+            filter_click(MenuRegion::Filter(3), Some(&filled), Some(&cursor), true, 0),
             FilterClick::SetTemplate { filter_index: 3 }
         );
     }
@@ -1657,16 +1733,16 @@ mod tests {
     fn a_vest_on_the_cursor_is_rejected_and_an_empty_cursor_clears() {
         let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
         assert_eq!(
-            filter_click(MenuRegion::Filter(0), None, Some(&vest), false, false),
+            filter_click(MenuRegion::Filter(0), None, Some(&vest), false, 0),
             FilterClick::RejectVest
         );
         let filled = dirt(1);
         assert_eq!(
-            filter_click(MenuRegion::Filter(2), Some(&filled), None, false, false),
+            filter_click(MenuRegion::Filter(2), Some(&filled), None, false, 0),
             FilterClick::ClearTemplate { filter_index: 2 }
         );
         assert_eq!(
-            filter_click(MenuRegion::Filter(2), None, None, false, false),
+            filter_click(MenuRegion::Filter(2), None, None, false, 0),
             FilterClick::Nothing
         );
     }
@@ -1676,11 +1752,11 @@ mod tests {
         let slot = dirt(5);
         let cursor = stone(3);
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, false),
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, 0),
             FilterClick::PickUp
         );
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), None, Some(&slot), false, false),
+            filter_click(MenuRegion::Inventory(300), None, Some(&slot), false, 0),
             FilterClick::PutDown
         );
         assert_eq!(
@@ -1689,7 +1765,7 @@ mod tests {
                 Some(&slot),
                 Some(&cursor),
                 false,
-                false
+                0
             ),
             FilterClick::Swap
         );
@@ -1700,7 +1776,7 @@ mod tests {
                 Some(&slot),
                 Some(&same),
                 false,
-                false
+                0
             ),
             FilterClick::PutDown
         );
@@ -1711,16 +1787,16 @@ mod tests {
         let slot = dirt(5);
         let cursor = stone(3);
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), None, Some(&cursor), true, false),
+            filter_click(MenuRegion::Inventory(300), None, Some(&cursor), true, 0),
             FilterClick::PlaceOne
         );
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), Some(&slot), None, true, false),
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, true, 0),
             FilterClick::PickUpHalf { amount: 3 }
         );
         let four = dirt(4);
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), Some(&four), None, true, false),
+            filter_click(MenuRegion::Inventory(300), Some(&four), None, true, 0),
             FilterClick::PickUpHalf { amount: 2 }
         );
         assert_eq!(
@@ -1729,7 +1805,7 @@ mod tests {
                 Some(&slot),
                 Some(&cursor),
                 true,
-                false
+                0
             ),
             FilterClick::Swap
         );
@@ -1739,11 +1815,11 @@ mod tests {
     fn unsupported_click_modes_move_nothing() {
         let slot = dirt(5);
         assert_eq!(
-            filter_click(MenuRegion::Filter(0), None, Some(&slot), false, true),
+            filter_click(MenuRegion::Filter(0), None, Some(&slot), false, 2),
             FilterClick::Nothing
         );
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, true),
+            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, 2),
             FilterClick::Nothing
         );
     }
@@ -1773,11 +1849,11 @@ mod tests {
         let banked = dirt(7);
         let carried = stone(6);
         assert_eq!(
-            storage_click(MenuRegion::Storage(0), Some(&banked), None, false, false),
+            storage_click(MenuRegion::Storage(0), Some(&banked), None, false, 0),
             StorageClick::PickUp
         );
         assert_eq!(
-            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, false),
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, 0),
             StorageClick::PutDown
         );
         assert_eq!(
@@ -1786,31 +1862,25 @@ mod tests {
                 Some(&banked),
                 Some(&carried),
                 false,
-                false
+                0
             ),
             StorageClick::Swap
         );
         let same = dirt(3);
         assert_eq!(
-            storage_click(
-                MenuRegion::Storage(0),
-                Some(&banked),
-                Some(&same),
-                false,
-                false
-            ),
+            storage_click(MenuRegion::Storage(0), Some(&banked), Some(&same), false, 0),
             StorageClick::PutDown
         );
         assert_eq!(
-            storage_click(MenuRegion::Storage(0), Some(&banked), None, true, false),
+            storage_click(MenuRegion::Storage(0), Some(&banked), None, true, 0),
             StorageClick::PickUpHalf { amount: 4 }
         );
         assert_eq!(
-            storage_click(MenuRegion::Storage(1), None, Some(&carried), true, false),
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), true, 0),
             StorageClick::PlaceOne
         );
         assert_eq!(
-            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, true),
+            storage_click(MenuRegion::Storage(1), None, Some(&carried), false, 2),
             StorageClick::Nothing
         );
     }
@@ -1820,24 +1890,150 @@ mod tests {
         let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
         let banked = dirt(7);
         assert_eq!(
-            storage_click(MenuRegion::Storage(0), None, Some(&vest), false, false),
+            storage_click(MenuRegion::Storage(0), None, Some(&vest), false, 0),
             StorageClick::RejectVestPlacement
         );
         assert_eq!(
-            storage_click(
-                MenuRegion::Storage(0),
-                Some(&banked),
-                Some(&vest),
-                true,
-                false
-            ),
+            storage_click(MenuRegion::Storage(0), Some(&banked), Some(&vest), true, 0),
             StorageClick::RejectVestPlacement
         );
         // The player's own inventory slots are vanilla slots: a vest may be
         // put down there (upstream `mayPlace` guards only the vest slots).
         assert_eq!(
-            storage_click(MenuRegion::Inventory(300), None, Some(&vest), false, false),
+            storage_click(MenuRegion::Inventory(300), None, Some(&vest), false, 0),
             StorageClick::PutDown
+        );
+    }
+
+    // --- 0.1.12: shift-click quick-move (upstream `UVInventoryMenu.quickMoveStack`) ---
+    //
+    // Upstream tries destination slots once each, in menu order, merging into a
+    // same-item stack or filling an empty slot (insertItem remainder semantics),
+    // and refuses a vest source outright. The filter menu's quickMoveStack is
+    // EMPTY unconditionally, and its clicked() default clears a filter slot.
+
+    #[test]
+    fn quick_move_mode_is_click_type_one() {
+        assert_eq!(QUICK_MOVE_MODE, 1);
+        assert!(is_quick_move(QUICK_MOVE_MODE));
+        assert!(!is_quick_move(0));
+        assert!(!is_quick_move(2));
+    }
+
+    #[test]
+    fn quick_move_plans_a_whole_stack_into_the_first_free_destination() {
+        let source = stone(6);
+        let destinations = [None, None];
+        assert_eq!(
+            quick_move_plan(Some(&source), &destinations),
+            vec![QuickMove { dest: 0, count: 6 }]
+        );
+    }
+
+    #[test]
+    fn quick_move_merges_then_fills_in_destination_order() {
+        // Slot order is tried once each: the same-item partial first, then the
+        // empty slot takes what is left.
+        let source = stone(10);
+        let destinations = [
+            stack("minecraft:stone", 60),
+            None,
+            stack("minecraft:dirt", 3),
+        ];
+        assert_eq!(
+            quick_move_plan(Some(&source), &destinations),
+            vec![
+                QuickMove { dest: 0, count: 4 },
+                QuickMove { dest: 1, count: 6 },
+            ]
+        );
+        // An empty slot ahead of a partial fills first (no merge-first pass,
+        // unlike restock): upstream iterates slots in order.
+        let destinations = [None, stack("minecraft:stone", 60)];
+        assert_eq!(
+            quick_move_plan(Some(&source), &destinations),
+            vec![QuickMove { dest: 0, count: 10 }]
+        );
+    }
+
+    #[test]
+    fn quick_move_refuses_a_vest_source_and_moves_nothing_else() {
+        let vest = SlotStack::new(VEST_IDS[0], 1);
+        assert!(quick_move_plan(Some(&vest), &[None]).is_empty());
+        assert!(quick_move_plan(None, &[None]).is_empty());
+        let stone_stack = stone(5);
+        assert!(quick_move_plan(Some(&stone_stack), &[stack("minecraft:dirt", 2)]).is_empty());
+    }
+
+    #[test]
+    fn shift_clicks_in_the_storage_menu_plan_a_quick_move() {
+        let loose = stone(6);
+        assert_eq!(
+            storage_click(
+                MenuRegion::Inventory(300),
+                Some(&loose),
+                None,
+                false,
+                QUICK_MOVE_MODE
+            ),
+            StorageClick::QuickMove
+        );
+        let banked = dirt(7);
+        assert_eq!(
+            storage_click(
+                MenuRegion::Storage(0),
+                Some(&banked),
+                None,
+                false,
+                QUICK_MOVE_MODE
+            ),
+            StorageClick::QuickMove
+        );
+        // A vest shift-clicked out of the inventory is refused whole (upstream
+        // returns EMPTY for a vest source): nothing is planned to move.
+        let vest = SlotStack::new(VEST_IDS[0], 1);
+        assert_eq!(
+            storage_click(
+                MenuRegion::Inventory(300),
+                Some(&vest),
+                None,
+                false,
+                QUICK_MOVE_MODE
+            ),
+            StorageClick::Nothing
+        );
+        // Non-shift modes are unchanged: plain pickup still picks up.
+        assert_eq!(
+            storage_click(MenuRegion::Inventory(300), Some(&loose), None, false, 0),
+            StorageClick::PickUp
+        );
+    }
+
+    #[test]
+    fn shift_clicks_in_the_filter_menu_move_nothing_but_clear_a_template() {
+        // Inventory side: upstream quickMoveStack is EMPTY — nothing moves.
+        let loose = stone(6);
+        assert_eq!(
+            filter_click(
+                MenuRegion::Inventory(300),
+                Some(&loose),
+                None,
+                false,
+                QUICK_MOVE_MODE
+            ),
+            FilterClick::Nothing
+        );
+        // Filter side: upstream clicked()'s default branch clears the slot.
+        let template = dirt(1);
+        assert_eq!(
+            filter_click(
+                MenuRegion::Filter(2),
+                Some(&template),
+                None,
+                false,
+                QUICK_MOVE_MODE
+            ),
+            FilterClick::ClearTemplate { filter_index: 2 }
         );
     }
 }

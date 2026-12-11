@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use mod_api::{
     ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host,
     HostSide, HostTransaction, InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack,
-    KeyRegistration, MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotBacking, PlayerRef,
-    RegisterCommandsEvent, Registrar, RunModCommandEvent, ServerHost, Text, Transaction,
+    KeyRegistration, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking,
+    PlayerRef, RegisterCommandsEvent, Registrar, RunModCommandEvent, ServerHost, Text, Transaction,
     UseItemEvent, backend_of,
 };
 
@@ -27,9 +27,9 @@ use crate::runtime::{
     SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
     binding_presses, can_receive, container_slot_count, filter_click, filter_ids_of,
     filter_menu_global_slot, filter_menu_rows, gui_key_command, is_vest, load_plan,
-    restock_key_command, restock_plan, save_load_key_command, save_plan, slots_for, storage_click,
-    storage_half_of, storage_menu_global_slot, storage_menu_rows, swap_index, swap_key_command,
-    swap_key_presses, upgrade_carry, upgrade_tier, use_open_kind,
+    quick_move_plan, restock_key_command, restock_plan, save_load_key_command, save_plan,
+    slots_for, storage_click, storage_half_of, storage_menu_global_slot, storage_menu_rows,
+    swap_index, swap_key_command, swap_key_presses, upgrade_carry, upgrade_tier, use_open_kind,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
@@ -1492,8 +1492,24 @@ pub fn on_menu_clicked(
             slot_plain.as_ref(),
             cursor_plain.as_ref(),
             event.button == 1,
-            event.mode != 0,
+            event.mode,
         );
+        if matches!(plan, StorageClick::QuickMove) {
+            if !player_available(host, player) {
+                return;
+            }
+            if execute_quick_move(host, player, &menu, &open, region, &slot_place, &slot_stack) {
+                refresh_vest_menu(
+                    host,
+                    event.uuid,
+                    event.window,
+                    &open.vest,
+                    open.banks,
+                    VestMenuKind::Storage,
+                );
+            }
+            return;
+        }
         let move_plan = match plan {
             StorageClick::Nothing | StorageClick::RejectVestPlacement => return,
             StorageClick::PickUp => MovePlan::PickUp,
@@ -1501,6 +1517,9 @@ pub fn on_menu_clicked(
             StorageClick::Swap => MovePlan::Swap,
             StorageClick::PickUpHalf { amount } => MovePlan::PickUpHalf(amount),
             StorageClick::PlaceOne => MovePlan::PlaceOne,
+            // Handled above, before this match: a quick-move never reaches
+            // the cursor-move executor.
+            StorageClick::QuickMove => return,
         };
         if !player_available(host, player) {
             return;
@@ -1530,7 +1549,7 @@ pub fn on_menu_clicked(
         slot_plain.as_ref(),
         cursor_plain.as_ref(),
         event.button == 1,
-        event.mode != 0,
+        event.mode,
     );
     match plan {
         FilterClick::Nothing => {}
@@ -1639,6 +1658,101 @@ enum MovePlan {
     Swap,
     PickUpHalf(u32),
     PlaceOne,
+}
+
+/// Execute one shift-click quick-move in the storage menu (upstream
+/// `UVInventoryMenu.quickMoveStack`): inventory -> storage fills the storage
+/// half in slot order, storage -> inventory fills the player's menu slots in
+/// menu order (the order `slot_backing` enumerates them, as upstream's slot
+/// list does). The pure [`quick_move_plan`] proposes the counts; every move
+/// is checked inside one transaction, so a stale destination refuses the
+/// whole click and nothing is half-moved. The anchored vest's own inventory
+/// slot is never a destination.
+fn execute_quick_move(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    region: MenuRegion,
+    source_place: &ItemPlace,
+    source_stack: &Option<ItemStack>,
+) -> bool {
+    fn plain_of(host: &dyn Host, stack: &Option<ItemStack>) -> Option<SlotStack> {
+        stack.as_ref().map(|stack| SlotStack {
+            item: stack.item().id(host),
+            count: stack.count(),
+        })
+    }
+    let slots = usize::from(open.banks) * HOTBAR_SLOTS;
+    let mut destinations: Vec<(ItemPlace, Option<SlotStack>)> = Vec::new();
+    match region {
+        MenuRegion::Inventory(_) => {
+            for index in 0..slots {
+                let Some(global) = storage_menu_global_slot(index, open.banks) else {
+                    continue;
+                };
+                let place = nest(&open.vest, global);
+                let held = place.stack(host);
+                let plain = plain_of(&*host, &held);
+                destinations.push((place, plain));
+            }
+        }
+        MenuRegion::Storage(_) => {
+            let ItemPlace::PlayerSlot {
+                slot: anchor_slot, ..
+            } = open.vest
+            else {
+                return false;
+            };
+            // Menu slots past the vest's own are the player's, in menu order;
+            // scan a generous window past them and keep the inventory slots
+            // (backing `Player(0..36)`), never the anchor the vest sits in.
+            for menu_slot in 0..slots + 64 {
+                let Some(MenuSlotBacking::Player(index)) = menu.slot_backing(host, menu_slot)
+                else {
+                    continue;
+                };
+                if index >= 36 || i32::try_from(index).ok() == Some(anchor_slot) {
+                    continue;
+                }
+                let place = ItemPlace::MenuSlot {
+                    menu: *menu,
+                    slot: menu_slot,
+                };
+                let held = place.stack(host);
+                let plain = plain_of(&*host, &held);
+                destinations.push((place, plain));
+            }
+        }
+        MenuRegion::Filter(_) => return false,
+    }
+    let source_plain = plain_of(&*host, source_stack);
+    let dest_plains: Vec<Option<SlotStack>> = destinations
+        .iter()
+        .map(|(_, plain)| plain.clone())
+        .collect();
+    let plan = quick_move_plan(source_plain.as_ref(), &dest_plains);
+    if plan.is_empty() || !acting_vest_ok(host, player, &open.vest) {
+        return false;
+    }
+    let Some(source) = source_stack.as_ref() else {
+        return false;
+    };
+    host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        for movement in &plan {
+            let Some((dest_place, _)) = destinations.get(movement.dest) else {
+                return Err(());
+            };
+            if !move_checked(host, tx, source_place, dest_place, source, movement.count) {
+                return Err(());
+            }
+        }
+        Ok::<(), ()>(())
+    })
+    .is_ok()
 }
 
 /// Execute one cursor move in a single transaction with checked counts.
