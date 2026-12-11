@@ -659,6 +659,199 @@ pub fn is_quick_move(mode: i32) -> bool {
     mode == QUICK_MOVE_MODE
 }
 
+/// `ClickType.SWAP`'s id (number-key / offhand-swap over a slot).
+pub const SWAP_MODE: i32 = 2;
+
+/// `ClickType.CLONE`'s id (middle-click pick in creative).
+pub const CLONE_MODE: i32 = 3;
+
+/// `ClickType.THROW`'s id (`Q` over a slot: one item, or the whole stack
+/// with Control held).
+pub const THROW_MODE: i32 = 4;
+
+/// `ClickType.QUICK_CRAFT`'s id (a drag distributing the carried stack).
+pub const QUICK_CRAFT_MODE: i32 = 5;
+
+/// `ClickType.PICKUP_ALL`'s id (double-click gather).
+pub const PICKUP_ALL_MODE: i32 = 6;
+
+/// Whether a `menu_clicked` mode is a hotbar swap.
+pub fn is_swap(mode: i32) -> bool {
+    mode == SWAP_MODE
+}
+
+/// Whether a `menu_clicked` mode is a creative clone.
+pub fn is_clone(mode: i32) -> bool {
+    mode == CLONE_MODE
+}
+
+/// Whether a `menu_clicked` mode is a throw.
+pub fn is_throw(mode: i32) -> bool {
+    mode == THROW_MODE
+}
+
+/// Whether a `menu_clicked` mode is a quick-craft drag op.
+pub fn is_drag(mode: i32) -> bool {
+    mode == QUICK_CRAFT_MODE
+}
+
+/// Whether a `menu_clicked` mode is a double-click gather.
+pub fn is_pickup_all(mode: i32) -> bool {
+    mode == PICKUP_ALL_MODE
+}
+
+/// The stack capacity the pure rules assume for `item`: a vest stacks to
+/// one, everything else to [`MAX_STACK`] (the port's existing simplification
+/// for per-item limits — see the notes' clone/gather deviation).
+fn stack_capacity(item: &str) -> u32 {
+    if is_vest(item) { 1 } else { MAX_STACK }
+}
+
+/// Whether a SWAP click exchanges the clicked slot with the hotbar slot (or
+/// off hand) named by `button` (vanilla `AbstractContainerMenu` SWAP over
+/// the checked places). `clicked_player_index` is the clicked slot's player
+/// inventory index when it is one (`None` for a vest-side slot): swapping a
+/// slot with itself does nothing, and armour targets (36..40) are refused
+/// because equippability is not a pure rule. A vest coming from the hotbar
+/// may never land in a storage slot (upstream `mayPlace`); the player's own
+/// slots take it as vanilla allows.
+pub fn swap_plan(
+    region: MenuRegion,
+    slot: Option<&SlotStack>,
+    other: Option<&SlotStack>,
+    button: i32,
+    clicked_player_index: Option<usize>,
+) -> bool {
+    if !(0..=8).contains(&button) && button != 40 {
+        return false;
+    }
+    if clicked_player_index == Some(button as usize) {
+        return false;
+    }
+    if clicked_player_index.is_some_and(|index| (36..40).contains(&index)) {
+        return false;
+    }
+    if slot.is_none() && other.is_none() {
+        return false;
+    }
+    match region {
+        MenuRegion::Storage(_) => !other.is_some_and(|other| is_vest(&other.item)),
+        MenuRegion::Inventory(_) => true,
+        MenuRegion::Filter(_) => false,
+    }
+}
+
+/// How many items a THROW click drops from the clicked slot: one for
+/// button 0, the whole stack for button 1, with an empty cursor (vanilla
+/// refuses a throw while carrying). `None` moves nothing.
+pub fn throw_plan(slot: Option<&SlotStack>, button: i32, carried_empty: bool) -> Option<u32> {
+    if !carried_empty {
+        return None;
+    }
+    let slot = slot?;
+    if slot.count == 0 {
+        return None;
+    }
+    match button {
+        0 => Some(1),
+        1 => Some(slot.count),
+        _ => None,
+    }
+}
+
+/// The cursor count a CLONE click creates from the clicked slot: a full
+/// stack at the item's capacity, creative players with an empty cursor
+/// only (vanilla CLONE). `None` creates nothing.
+pub fn clone_plan(slot: Option<&SlotStack>, creative: bool, carried_empty: bool) -> Option<u32> {
+    if !creative || !carried_empty {
+        return None;
+    }
+    let slot = slot?;
+    (slot.count > 0).then_some(stack_capacity(&slot.item))
+}
+
+/// One gather move of a PICKUP_ALL plan: take `count` from snapshot slot
+/// `slot` onto the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickUpAllMove {
+    pub slot: usize,
+    pub count: u32,
+}
+
+/// Plan a double-click gather (vanilla PICKUP_ALL): same-item stacks walk
+/// into the carried stack in menu order (button 0 forward, otherwise
+/// backward), stacks already at capacity only in the second pass. A filled
+/// pickable clicked slot refuses the whole click, as vanilla does, and
+/// unpickable slots (filter templates, the anchored vest) never give.
+pub fn pickup_all_plan(
+    carried: Option<&SlotStack>,
+    clicked_index: usize,
+    button: i32,
+    slots: &[Option<SlotStack>],
+    pickable: &[bool],
+) -> Vec<PickUpAllMove> {
+    let Some(carried) = carried else {
+        return Vec::new();
+    };
+    if carried.count == 0 {
+        return Vec::new();
+    }
+    let Some(clicked) = slots.get(clicked_index) else {
+        return Vec::new();
+    };
+    if clicked.is_some() && pickable.get(clicked_index).copied().unwrap_or(false) {
+        return Vec::new();
+    }
+    let capacity = stack_capacity(&carried.item);
+    let mut room = capacity.saturating_sub(carried.count);
+    if room == 0 {
+        return Vec::new();
+    }
+    let order: Vec<usize> = if button == 0 {
+        (0..slots.len()).collect()
+    } else {
+        (0..slots.len()).rev().collect()
+    };
+    let mut taken = vec![0_u32; slots.len()];
+    let mut moves = Vec::new();
+    for pass in 0..2 {
+        for &index in &order {
+            if room == 0 {
+                break;
+            }
+            if !pickable.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(stack) = &slots[index] else {
+                continue;
+            };
+            if stack.item != carried.item {
+                continue;
+            }
+            let available = stack.count.saturating_sub(taken[index]);
+            if available == 0 {
+                continue;
+            }
+            if pass == 0 && stack.count >= stack_capacity(&stack.item) {
+                continue;
+            }
+            let take = room.min(available);
+            taken[index] += take;
+            room -= take;
+            moves.push(PickUpAllMove {
+                slot: index,
+                count: take,
+            });
+        }
+    }
+    moves
+}
+
+// Quick-craft drags (mode 5) have no pure plan in 0.1.13: no control verb
+// can make the client send a multi-slot drag into a mod menu at this pin
+// (it degenerates to a one-slot pickup — see the notes' per-mode table,
+// `blocked(ctl-quick-craft-drag)`), so mode 5 moves nothing here.
+
 /// One destination of a planned quick-move: put `count` into destination
 /// index `dest` (an index into the destination list the caller supplies,
 /// in menu order).
@@ -754,11 +947,14 @@ pub enum FilterClick {
 /// rejected, and an empty cursor clears the template. Inventory slots follow
 /// vanilla pickup semantics (left: whole/swap; right: one/half), which the
 /// player needs to load the cursor in the first place. `mode` is the click's
-/// `ClickType` id: only plain pickup (0) moves stacks here, plus shift-click
-/// (1), whose upstream behaviour in this menu is measured — `quickMoveStack`
-/// returns `EMPTY` (nothing moves between the halves) and `clicked`'s
-/// default branch clears a filter slot's template. Drags and every other
-/// mode move nothing.
+/// `ClickType` id: plain pickup (0) is the cursor move above; shift-click
+/// (1) moves nothing between the halves (`quickMoveStack` returns `EMPTY`)
+/// and clears a filter slot's template; SWAP (2) and PICKUP_ALL (6) on a
+/// filter slot follow the same `clicked` branch as pickup (a vest cursor
+/// simply does nothing there); CLONE/THROW/drag ops (3/4/5) on a filter
+/// slot fall into `clicked`'s default branch, which clears the template.
+/// Inventory-slot clicks in the other modes are handled by the shared
+/// new-mode plans in the glue and answer `Nothing` here.
 pub fn filter_click(
     region: MenuRegion,
     slot: Option<&SlotStack>,
@@ -767,6 +963,29 @@ pub fn filter_click(
     mode: i32,
 ) -> FilterClick {
     if is_quick_move(mode) {
+        return match region {
+            MenuRegion::Filter(index) if slot.is_some() => FilterClick::ClearTemplate {
+                filter_index: index,
+            },
+            _ => FilterClick::Nothing,
+        };
+    }
+    if is_swap(mode) || is_pickup_all(mode) {
+        return match region {
+            MenuRegion::Filter(index) => match cursor {
+                Some(carried) if is_vest(&carried.item) => FilterClick::Nothing,
+                Some(_) => FilterClick::SetTemplate {
+                    filter_index: index,
+                },
+                None if slot.is_some() => FilterClick::ClearTemplate {
+                    filter_index: index,
+                },
+                None => FilterClick::Nothing,
+            },
+            _ => FilterClick::Nothing,
+        };
+    }
+    if is_clone(mode) || is_throw(mode) || is_drag(mode) {
         return match region {
             MenuRegion::Filter(index) if slot.is_some() => FilterClick::ClearTemplate {
                 filter_index: index,
@@ -1812,14 +2031,63 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_click_modes_move_nothing() {
+    fn swap_pickup_all_and_other_modes_follow_the_filter_branch() {
+        // Upstream UVFilterMenu.clicked handles SWAP/PICKUP/PICKUP_ALL in its
+        // filter branch (a carried stack copies a template, an empty cursor
+        // clears) and every other mode falls into the default branch, which
+        // clears the slot. Inventory slots stay with the shared new-mode plans
+        // in the glue, so filter_click still answers Nothing there.
         let slot = dirt(5);
         assert_eq!(
-            filter_click(MenuRegion::Filter(0), None, Some(&slot), false, 2),
-            FilterClick::Nothing
+            filter_click(MenuRegion::Filter(0), None, Some(&slot), false, SWAP_MODE),
+            FilterClick::SetTemplate { filter_index: 0 }
         );
         assert_eq!(
-            filter_click(MenuRegion::Inventory(300), Some(&slot), None, false, 2),
+            filter_click(
+                MenuRegion::Filter(0),
+                None,
+                Some(&slot),
+                false,
+                PICKUP_ALL_MODE
+            ),
+            FilterClick::SetTemplate { filter_index: 0 }
+        );
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        assert_eq!(
+            filter_click(MenuRegion::Filter(0), None, Some(&vest), false, SWAP_MODE),
+            FilterClick::Nothing
+        );
+        let filled = dirt(1);
+        assert_eq!(
+            filter_click(
+                MenuRegion::Filter(2),
+                Some(&filled),
+                None,
+                false,
+                PICKUP_ALL_MODE
+            ),
+            FilterClick::ClearTemplate { filter_index: 2 }
+        );
+        for mode in [CLONE_MODE, THROW_MODE, QUICK_CRAFT_MODE] {
+            assert_eq!(
+                filter_click(MenuRegion::Filter(2), Some(&filled), None, false, mode),
+                FilterClick::ClearTemplate { filter_index: 2 },
+                "mode {mode}"
+            );
+            assert_eq!(
+                filter_click(MenuRegion::Filter(2), None, None, false, mode),
+                FilterClick::Nothing,
+                "mode {mode} on an empty slot"
+            );
+        }
+        assert_eq!(
+            filter_click(
+                MenuRegion::Inventory(300),
+                Some(&slot),
+                None,
+                false,
+                SWAP_MODE
+            ),
             FilterClick::Nothing
         );
     }
@@ -2035,5 +2303,214 @@ mod tests {
             ),
             FilterClick::ClearTemplate { filter_index: 2 }
         );
+    }
+
+    // --- 0.1.13: remaining vanilla click modes (SWAP/THROW/CLONE/PICKUP_ALL/drag) ---
+    //
+    // Vanilla `AbstractContainerMenu.clicked` semantics over the same checked
+    // moves, as mirrored by the pin's menu engine: SWAP exchanges the clicked
+    // slot with a hotbar slot (button 0..8) or the off hand (40); THROW drops
+    // one (button 0) or the whole stack (button 1) from the clicked slot with
+    // an empty cursor; CLONE fills the cursor at max stack in creative only;
+    // PICKUP_ALL gathers same-item stacks into the carried stack (a filled
+    // clicked slot refuses); a drag distributes the carried stack over the
+    // dragged slots (split / one-per-slot / creative fill).
+
+    #[test]
+    fn click_mode_ids_match_vanilla_click_types() {
+        assert_eq!(SWAP_MODE, 2);
+        assert_eq!(CLONE_MODE, 3);
+        assert_eq!(THROW_MODE, 4);
+        assert_eq!(QUICK_CRAFT_MODE, 5);
+        assert_eq!(PICKUP_ALL_MODE, 6);
+        assert!(is_swap(SWAP_MODE) && is_clone(CLONE_MODE) && is_throw(THROW_MODE));
+        assert!(is_drag(QUICK_CRAFT_MODE) && is_pickup_all(PICKUP_ALL_MODE));
+        assert!(!is_swap(1) && !is_throw(0) && !is_drag(6));
+    }
+
+    #[test]
+    fn swap_exchanges_the_clicked_slot_with_the_named_hotbar_slot() {
+        let banked = dirt(7);
+        let hotbar = stone(6);
+        // Storage slot <-> hotbar slot, both directions conserve by exchange.
+        assert!(swap_plan(
+            MenuRegion::Storage(0),
+            Some(&banked),
+            Some(&hotbar),
+            1,
+            None
+        ));
+        assert!(swap_plan(
+            MenuRegion::Inventory(9),
+            Some(&hotbar),
+            Some(&banked),
+            3,
+            Some(20)
+        ));
+        // Empty <-> filled swaps move the whole stack either way.
+        assert!(swap_plan(
+            MenuRegion::Storage(0),
+            None,
+            Some(&hotbar),
+            1,
+            None
+        ));
+        assert!(swap_plan(
+            MenuRegion::Storage(0),
+            Some(&banked),
+            None,
+            1,
+            None
+        ));
+    }
+
+    #[test]
+    fn swap_refuses_same_slot_armour_and_bad_buttons() {
+        let banked = dirt(7);
+        let hotbar = stone(6);
+        assert!(!swap_plan(MenuRegion::Storage(0), None, None, 1, None));
+        // The clicked slot IS the named hotbar slot: vanilla does nothing.
+        assert!(!swap_plan(
+            MenuRegion::Inventory(1),
+            Some(&banked),
+            Some(&hotbar),
+            1,
+            Some(1)
+        ));
+        // Armour targets take only equippable stacks; the pure plan cannot
+        // prove equippability and refuses them whole.
+        assert!(!swap_plan(
+            MenuRegion::Inventory(500),
+            None,
+            Some(&hotbar),
+            1,
+            Some(37)
+        ));
+        for button in [-1, 9, 39, 41] {
+            assert!(!swap_plan(
+                MenuRegion::Storage(0),
+                Some(&banked),
+                Some(&hotbar),
+                button,
+                None
+            ));
+        }
+        // Off hand: button 40 swaps with the off hand, never with itself.
+        assert!(swap_plan(
+            MenuRegion::Storage(0),
+            Some(&banked),
+            Some(&hotbar),
+            40,
+            None
+        ));
+        assert!(!swap_plan(
+            MenuRegion::Inventory(504),
+            Some(&banked),
+            Some(&hotbar),
+            40,
+            Some(40)
+        ));
+    }
+
+    #[test]
+    fn swap_refuses_a_vest_into_a_storage_slot_but_not_the_inventory() {
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        let banked = dirt(7);
+        // Upstream storage mayPlace refuses UVVestItem in a storage slot.
+        assert!(!swap_plan(
+            MenuRegion::Storage(0),
+            Some(&banked),
+            Some(&vest),
+            1,
+            None
+        ));
+        assert!(!swap_plan(
+            MenuRegion::Storage(0),
+            None,
+            Some(&vest),
+            1,
+            None
+        ));
+        // A player's own slots are vanilla: a vest may swap onto one.
+        assert!(swap_plan(
+            MenuRegion::Inventory(9),
+            None,
+            Some(&vest),
+            1,
+            Some(20)
+        ));
+    }
+
+    #[test]
+    fn throw_drops_one_or_the_whole_clicked_stack_with_an_empty_cursor() {
+        let slot = stone(6);
+        assert_eq!(throw_plan(Some(&slot), 0, true), Some(1));
+        assert_eq!(throw_plan(Some(&slot), 1, true), Some(6));
+        assert_eq!(throw_plan(Some(&slot), 2, true), None);
+        // Vanilla refuses a throw while a stack is carried.
+        assert_eq!(throw_plan(Some(&slot), 0, false), None);
+        assert_eq!(throw_plan(None, 0, true), None);
+    }
+
+    #[test]
+    fn clone_fills_the_cursor_at_max_stack_in_creative_only() {
+        let slot = dirt(7);
+        assert_eq!(clone_plan(Some(&slot), true, true), Some(MAX_STACK));
+        assert_eq!(clone_plan(Some(&slot), false, true), None);
+        assert_eq!(clone_plan(Some(&slot), true, false), None);
+        assert_eq!(clone_plan(None, true, true), None);
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        assert_eq!(clone_plan(Some(&vest), true, true), Some(1));
+    }
+
+    #[test]
+    fn pickup_all_gathers_same_item_stacks_full_stacks_second() {
+        // Menu order: [storage dirt7, dirt64, dirt5, clicked empty, stone4].
+        let slots: Vec<Option<SlotStack>> = vec![
+            Some(dirt(7)),
+            Some(dirt(64)),
+            Some(dirt(5)),
+            None,
+            Some(stone(4)),
+        ];
+        let pickable = [true, true, true, true, true];
+        let carried = dirt(3);
+        // Pass one skips the max stack (dirt64), pass two takes 49 of it.
+        assert_eq!(
+            pickup_all_plan(Some(&carried), 3, 0, &slots, &pickable),
+            vec![
+                PickUpAllMove { slot: 0, count: 7 },
+                PickUpAllMove { slot: 2, count: 5 },
+                PickUpAllMove { slot: 1, count: 49 },
+            ]
+        );
+        // Button 1 walks the menu backwards, full stacks still second.
+        assert_eq!(
+            pickup_all_plan(Some(&carried), 3, 1, &slots, &pickable),
+            vec![
+                PickUpAllMove { slot: 2, count: 5 },
+                PickUpAllMove { slot: 0, count: 7 },
+                PickUpAllMove { slot: 1, count: 49 },
+            ]
+        );
+    }
+
+    #[test]
+    fn pickup_all_refuses_a_filled_clicked_slot_and_unpickable_slots() {
+        let slots: Vec<Option<SlotStack>> = vec![Some(dirt(7)), Some(dirt(5)), None];
+        let carried = dirt(3);
+        // Clicked slot already holds a pickable stack: vanilla returns.
+        assert!(pickup_all_plan(Some(&carried), 0, 0, &slots, &[true, true, true]).is_empty());
+        // Unpickable slots (filter templates, the anchor) never give items.
+        assert_eq!(
+            pickup_all_plan(Some(&carried), 2, 0, &slots, &[false, true, true]),
+            vec![PickUpAllMove { slot: 1, count: 5 }]
+        );
+        // No carried stack, and a vest carried (its max stack is one).
+        assert!(pickup_all_plan(None, 2, 0, &slots, &[true, true, true]).is_empty());
+        let vest = SlotStack::new("utilityvest:leather_utility_vest", 1);
+        let vest_slots: Vec<Option<SlotStack>> =
+            vec![Some(SlotStack::new("utilityvest:leather_utility_vest", 1))];
+        assert!(pickup_all_plan(Some(&vest), 1, 0, &vest_slots, &[true]).is_empty());
     }
 }

@@ -25,11 +25,12 @@ use crate::runtime::{
     BANKS, FilterClick, GUI_KEY_DEFAULT, GUI_KEY_ID, HOTBAR_SLOTS, LOAD_KEY_DEFAULT, LOAD_KEY_ID,
     MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT, SAVE_KEY_ID,
     SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
-    binding_presses, can_receive, container_slot_count, filter_click, filter_ids_of,
-    filter_menu_global_slot, filter_menu_rows, gui_key_command, is_vest, load_plan,
-    quick_move_plan, restock_key_command, restock_plan, save_load_key_command, save_plan,
-    slots_for, storage_click, storage_half_of, storage_menu_global_slot, storage_menu_rows,
-    swap_index, swap_key_command, swap_key_presses, upgrade_carry, upgrade_tier, use_open_kind,
+    binding_presses, can_receive, clone_plan, container_slot_count, filter_click, filter_ids_of,
+    filter_menu_global_slot, filter_menu_rows, gui_key_command, is_clone, is_pickup_all, is_swap,
+    is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan, restock_key_command,
+    restock_plan, save_load_key_command, save_plan, slots_for, storage_click, storage_half_of,
+    storage_menu_global_slot, storage_menu_rows, swap_index, swap_key_command, swap_key_presses,
+    swap_plan, throw_plan, upgrade_carry, upgrade_tier, use_open_kind,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
@@ -1400,6 +1401,497 @@ fn refresh_vest_menu(
     let _ = host.menu_set_items(uuid, window, items);
 }
 
+/// A stack as the pure rules see it (item id + count).
+fn plain_of(host: &dyn Host, stack: &Option<ItemStack>) -> Option<SlotStack> {
+    stack.as_ref().map(|stack| SlotStack {
+        item: stack.item().id(host),
+        count: stack.count(),
+    })
+}
+
+/// The region a menu slot belongs to, and (for player slots) its player
+/// inventory index. `None` for outside slots, hidden slots past the menu,
+/// and the anchored vest's own slot, which takes no click in any mode.
+fn click_region(
+    host: &dyn Host,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    slot: i32,
+) -> Option<(MenuRegion, Option<usize>)> {
+    let menu_slot = usize::try_from(slot).ok()?;
+    match menu.slot_backing(host, menu_slot) {
+        Some(MenuSlotBacking::Native(index)) if index < usize::from(open.banks) * HOTBAR_SLOTS => {
+            let region = match open.kind {
+                VestMenuKind::Filters => MenuRegion::Filter(index),
+                VestMenuKind::Storage => MenuRegion::Storage(index),
+            };
+            Some((region, None))
+        }
+        Some(MenuSlotBacking::Player(index)) => {
+            let ItemPlace::PlayerSlot {
+                slot: vest_slot, ..
+            } = open.vest
+            else {
+                return None;
+            };
+            if i32::try_from(index).ok() == Some(vest_slot) {
+                return None;
+            }
+            Some((MenuRegion::Inventory(menu_slot), Some(index)))
+        }
+        _ => None,
+    }
+}
+
+/// The place and current stack of one menu region.
+fn slot_place_and_stack(
+    host: &mut dyn ServerHost,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    region: MenuRegion,
+) -> Option<(ItemPlace, Option<ItemStack>)> {
+    let place = match region {
+        MenuRegion::Filter(index) => nest(&open.vest, filter_menu_global_slot(index, open.banks)?),
+        MenuRegion::Storage(index) => {
+            nest(&open.vest, storage_menu_global_slot(index, open.banks)?)
+        }
+        MenuRegion::Inventory(index) => ItemPlace::MenuSlot {
+            menu: *menu,
+            slot: index,
+        },
+    };
+    let stack = place.stack(host);
+    Some((place, stack))
+}
+
+/// Clear one filter template in one checked transaction (the execution
+/// behind `FilterClick::ClearTemplate`, shared with drag ops that pass a
+/// filter slot), then re-show the filter half.
+fn execute_clear_template(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    open: &OpenVestMenu,
+    uuid: u128,
+    window: i32,
+    filter_index: usize,
+) {
+    let Some(global) = filter_menu_global_slot(filter_index, open.banks) else {
+        return;
+    };
+    if !acting_vest_ok(host, player, &open.vest) {
+        return;
+    }
+    let cleared = host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        if set_slot(host, tx, &open.vest, global, None) {
+            Ok::<(), ()>(())
+        } else {
+            Err(())
+        }
+    });
+    if cleared.is_ok() {
+        refresh_vest_menu(
+            host,
+            uuid,
+            window,
+            &open.vest,
+            open.banks,
+            VestMenuKind::Filters,
+        );
+    }
+}
+
+/// The menu place backing player inventory index `other_index` (a hotbar
+/// slot or the off hand), for SWAP. The anchored vest's own slot is never
+/// a swap source: the anchor must stay put until close.
+fn other_slot_place(
+    host: &dyn Host,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    other_index: usize,
+) -> Option<ItemPlace> {
+    let ItemPlace::PlayerSlot {
+        slot: vest_slot, ..
+    } = open.vest
+    else {
+        return None;
+    };
+    if usize::try_from(vest_slot).ok() == Some(other_index) {
+        return None;
+    }
+    let slots = usize::from(open.banks) * HOTBAR_SLOTS;
+    for menu_slot in 0..slots + 64 {
+        if let Some(MenuSlotBacking::Player(index)) = menu.slot_backing(host, menu_slot)
+            && index == other_index
+        {
+            return Some(ItemPlace::MenuSlot {
+                menu: *menu,
+                slot: menu_slot,
+            });
+        }
+    }
+    None
+}
+
+/// Execute a SWAP click (mode 2) outside filter slots: exchange the clicked
+/// slot with the hotbar slot or off hand named by `button`, whole stacks,
+/// all-or-nothing in one checked transaction.
+#[allow(clippy::too_many_arguments)]
+fn execute_swap(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    event: &MenuClickedEvent,
+    region: MenuRegion,
+    clicked_player_index: Option<usize>,
+    slot_place: &ItemPlace,
+    slot_stack: &Option<ItemStack>,
+) {
+    let Ok(other_index) = usize::try_from(event.button) else {
+        return;
+    };
+    let Some(other_place) = other_slot_place(&*host, menu, open, other_index) else {
+        return;
+    };
+    let other_stack = other_place.stack(host);
+    let slot_plain = plain_of(&*host, slot_stack);
+    let other_plain = plain_of(&*host, &other_stack);
+    if !swap_plan(
+        region,
+        slot_plain.as_ref(),
+        other_plain.as_ref(),
+        event.button,
+        clicked_player_index,
+    ) {
+        return;
+    }
+    execute_swap_exchange(
+        host,
+        player,
+        open,
+        slot_place,
+        slot_stack,
+        &other_place,
+        &other_stack,
+    );
+    if matches!(region, MenuRegion::Storage(_)) {
+        refresh_vest_menu(
+            host,
+            event.uuid,
+            event.window,
+            &open.vest,
+            open.banks,
+            VestMenuKind::Storage,
+        );
+    }
+}
+
+/// Exchange two places' whole stacks in one checked transaction.
+fn execute_swap_exchange(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    open: &OpenVestMenu,
+    slot_place: &ItemPlace,
+    slot_stack: &Option<ItemStack>,
+    other_place: &ItemPlace,
+    other_stack: &Option<ItemStack>,
+) {
+    let _ = host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        if let Some(stack) = slot_stack {
+            let res = ItemResource::of(stack);
+            if slot_place.extract(host, tx, &res, stack.count()) != stack.count() {
+                return Err(());
+            }
+        }
+        if let Some(stack) = other_stack {
+            let res = ItemResource::of(stack);
+            if other_place.extract(host, tx, &res, stack.count()) != stack.count() {
+                return Err(());
+            }
+        }
+        if let Some(stack) = other_stack {
+            let res = ItemResource::of(stack);
+            if slot_place.insert(host, tx, &res, stack.count()) != stack.count() {
+                return Err(());
+            }
+        }
+        if let Some(stack) = slot_stack {
+            let res = ItemResource::of(stack);
+            if other_place.insert(host, tx, &res, stack.count()) != stack.count() {
+                return Err(());
+            }
+        }
+        Ok::<(), ()>(())
+    });
+}
+
+/// Execute a THROW click (mode 4) outside filter slots: take one or the
+/// whole clicked stack out (checked), then throw it from the player's
+/// eyes. A refused toss puts the stack back in its slot.
+#[allow(clippy::too_many_arguments)]
+fn execute_throw(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    open: &OpenVestMenu,
+    event: &MenuClickedEvent,
+    region: MenuRegion,
+    slot_place: &ItemPlace,
+    slot_stack: &Option<ItemStack>,
+) {
+    let slot_plain = plain_of(&*host, slot_stack);
+    let Some(amount) = throw_plan(slot_plain.as_ref(), event.button, true) else {
+        return;
+    };
+    let Some(stack) = slot_stack.clone() else {
+        return;
+    };
+    let mut thrown = stack.clone();
+    if thrown.set_count(amount).is_err() {
+        return;
+    }
+    let res = ItemResource::of(&stack);
+    let taken = host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        if slot_place.extract(host, tx, &res, amount) == amount {
+            Ok::<(), ()>(())
+        } else {
+            Err(())
+        }
+    });
+    if taken.is_err() {
+        return;
+    }
+    // `Ok(None)` means the stack is in the world. Anything else (a mod's
+    // item_toss veto hands the untouched stack back; a backend error) means
+    // nothing was thrown: put the extracted stack back in its slot.
+    if !matches!(player.drop_stack(host, thrown.clone(), true), Ok(None)) {
+        let _ = host.transaction(|host, tx| {
+            if !acting_vest_ok(host, player, &open.vest) {
+                return Err(());
+            }
+            let res = ItemResource::of(&thrown);
+            if slot_place.insert(host, tx, &res, amount) == amount {
+                Ok::<(), ()>(())
+            } else {
+                Err(())
+            }
+        });
+    }
+    if matches!(region, MenuRegion::Storage(_)) {
+        refresh_vest_menu(
+            host,
+            event.uuid,
+            event.window,
+            &open.vest,
+            open.banks,
+            VestMenuKind::Storage,
+        );
+    }
+}
+
+/// Execute a CLONE click (mode 3) outside filter slots: in creative, with
+/// an empty cursor, the clicked stack copies onto the cursor at its full
+/// capacity (the source slot keeps its stack).
+#[allow(clippy::too_many_arguments)]
+fn execute_clone(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    open: &OpenVestMenu,
+    slot_stack: &Option<ItemStack>,
+    cursor_place: &ItemPlace,
+) {
+    let creative = player.is_creative(host).unwrap_or(false);
+    let slot_plain = plain_of(&*host, slot_stack);
+    let Some(count) = clone_plan(slot_plain.as_ref(), creative, true) else {
+        return;
+    };
+    let Some(stack) = slot_stack.clone() else {
+        return;
+    };
+    let mut copy = stack.clone();
+    if copy.set_count(count).is_err() {
+        return;
+    }
+    let res = ItemResource::of(&copy);
+    let _ = host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        if cursor_place.insert(host, tx, &res, count) == count {
+            Ok::<(), ()>(())
+        } else {
+            Err(())
+        }
+    });
+}
+
+/// Execute a double-click gather (mode 6) outside filter slots over a
+/// whole-menu snapshot in menu order (vest half first, then the player's
+/// slots as the menu enumerates them; the anchored vest slot never gives).
+#[allow(clippy::too_many_arguments)]
+fn execute_pickup_all(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    event: &MenuClickedEvent,
+    region: MenuRegion,
+    cursor_place: &ItemPlace,
+    cursor: &Option<ItemStack>,
+) {
+    struct Snap {
+        place: ItemPlace,
+        stack: Option<ItemStack>,
+        region: MenuRegion,
+        pickable: bool,
+    }
+    let slots = usize::from(open.banks) * HOTBAR_SLOTS;
+    let mut snap: Vec<Snap> = Vec::new();
+    for index in 0..slots {
+        let region = match open.kind {
+            VestMenuKind::Filters => MenuRegion::Filter(index),
+            VestMenuKind::Storage => MenuRegion::Storage(index),
+        };
+        let Some((place, stack)) = slot_place_and_stack(host, menu, open, region) else {
+            continue;
+        };
+        snap.push(Snap {
+            place,
+            stack,
+            region,
+            pickable: open.kind == VestMenuKind::Storage,
+        });
+    }
+    let vest_slot = match open.vest {
+        ItemPlace::PlayerSlot { slot, .. } => usize::try_from(slot).ok(),
+        _ => None,
+    };
+    for menu_slot in 0..slots + 64 {
+        let Some(MenuSlotBacking::Player(index)) = menu.slot_backing(host, menu_slot) else {
+            continue;
+        };
+        if index > 40 {
+            continue;
+        }
+        let place = ItemPlace::MenuSlot {
+            menu: *menu,
+            slot: menu_slot,
+        };
+        let stack = place.stack(host);
+        snap.push(Snap {
+            place,
+            stack,
+            region: MenuRegion::Inventory(menu_slot),
+            pickable: Some(index) != vest_slot,
+        });
+    }
+    let Some(clicked_index) = snap.iter().position(|entry| entry.region == region) else {
+        return;
+    };
+    let plains: Vec<Option<SlotStack>> = snap.iter().map(|e| plain_of(&*host, &e.stack)).collect();
+    let pickable: Vec<bool> = snap.iter().map(|e| e.pickable).collect();
+    let cursor_plain = plain_of(&*host, cursor);
+    let plan = pickup_all_plan(
+        cursor_plain.as_ref(),
+        clicked_index,
+        event.button,
+        &plains,
+        &pickable,
+    );
+    if plan.is_empty() {
+        return;
+    }
+    let touched_storage = plan
+        .iter()
+        .any(|mv| matches!(snap[mv.slot].region, MenuRegion::Storage(_)));
+    let done = host.transaction(|host, tx| {
+        if !acting_vest_ok(host, player, &open.vest) {
+            return Err(());
+        }
+        for mv in &plan {
+            let entry = &snap[mv.slot];
+            let Some(stack) = entry.stack.as_ref() else {
+                return Err(());
+            };
+            if !move_checked(host, tx, &entry.place, cursor_place, stack, mv.count) {
+                return Err(());
+            }
+        }
+        Ok::<(), ()>(())
+    });
+    if done.is_ok() && touched_storage {
+        refresh_vest_menu(
+            host,
+            event.uuid,
+            event.window,
+            &open.vest,
+            open.banks,
+            VestMenuKind::Storage,
+        );
+    }
+}
+
+/// Dispatch one SWAP/THROW/CLONE/PICKUP_ALL click outside filter slots
+/// (filter slots follow `filter_click`'s branch instead).
+#[allow(clippy::too_many_arguments)]
+fn execute_new_mode_click(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    menu: &MenuRef,
+    open: &OpenVestMenu,
+    event: &MenuClickedEvent,
+    region: MenuRegion,
+    clicked_player_index: Option<usize>,
+    slot_place: &ItemPlace,
+    slot_stack: &Option<ItemStack>,
+    cursor_place: &ItemPlace,
+    cursor: &Option<ItemStack>,
+) {
+    if !player_available(host, player) {
+        return;
+    }
+    if is_swap(event.mode) {
+        execute_swap(
+            host,
+            player,
+            menu,
+            open,
+            event,
+            region,
+            clicked_player_index,
+            slot_place,
+            slot_stack,
+        );
+    } else if is_throw(event.mode) {
+        if cursor.is_none() {
+            execute_throw(host, player, open, event, region, slot_place, slot_stack);
+        }
+    } else if is_clone(event.mode) {
+        if cursor.is_none() {
+            execute_clone(host, player, open, slot_stack, cursor_place);
+        }
+    } else if is_pickup_all(event.mode) {
+        execute_pickup_all(
+            host,
+            player,
+            menu,
+            open,
+            event,
+            region,
+            cursor_place,
+            cursor,
+        );
+    }
+}
+
 /// A click in an open filter menu. The pin's `menu_clicked` moved nothing:
 /// this glue executes the pure `filter_click` plan — template writes against
 /// the vest's filter half (checked, one transaction, acting-player scoped),
@@ -1426,63 +1918,38 @@ pub fn on_menu_clicked(
     let Some(player) = host.player(event.uuid) else {
         return;
     };
-    let Ok(menu_slot) = usize::try_from(event.slot) else {
+    let Some((region, clicked_player_index)) = click_region(&*host, &menu, &open, event.slot)
+    else {
         return;
     };
-    let backing = menu.slot_backing(host, menu_slot);
-    let region = match backing {
-        Some(MenuSlotBacking::Native(index)) if index < usize::from(open.banks) * HOTBAR_SLOTS => {
-            match open.kind {
-                VestMenuKind::Filters => MenuRegion::Filter(index),
-                VestMenuKind::Storage => MenuRegion::Storage(index),
-            }
-        }
-        Some(MenuSlotBacking::Player(index)) => {
-            let ItemPlace::PlayerSlot {
-                slot: vest_slot, ..
-            } = open.vest
-            else {
-                return;
-            };
-            if i32::try_from(index).ok() == Some(vest_slot) {
-                return;
-            }
-            MenuRegion::Inventory(menu_slot)
-        }
-        _ => return,
-    };
-    fn plain_of(host: &dyn Host, stack: &Option<ItemStack>) -> Option<SlotStack> {
-        stack.as_ref().map(|stack| SlotStack {
-            item: stack.item().id(host),
-            count: stack.count(),
-        })
-    }
     let cursor_place = menu.cursor();
     let cursor = cursor_place.stack(host);
-    let (slot_stack, slot_place) = match region {
-        MenuRegion::Filter(index) => {
-            let global = filter_menu_global_slot(index, open.banks);
-            let Some(global) = global else { return };
-            (
-                nest(&open.vest, global).stack(host),
-                nest(&open.vest, global),
-            )
-        }
-        MenuRegion::Storage(index) => {
-            let global = storage_menu_global_slot(index, open.banks);
-            let Some(global) = global else { return };
-            (
-                nest(&open.vest, global).stack(host),
-                nest(&open.vest, global),
-            )
-        }
-        MenuRegion::Inventory(index) => {
-            let place = ItemPlace::MenuSlot { menu, slot: index };
-            (place.stack(host), place)
-        }
+    let Some((slot_place, slot_stack)) = slot_place_and_stack(host, &menu, &open, region) else {
+        return;
     };
     let slot_plain = plain_of(&*host, &slot_stack);
     let cursor_plain = plain_of(&*host, &cursor);
+    if !matches!(region, MenuRegion::Filter(_))
+        && (is_swap(event.mode)
+            || is_throw(event.mode)
+            || is_clone(event.mode)
+            || is_pickup_all(event.mode))
+    {
+        execute_new_mode_click(
+            host,
+            player,
+            &menu,
+            &open,
+            event,
+            region,
+            clicked_player_index,
+            &slot_place,
+            &slot_stack,
+            &cursor_place,
+            &cursor,
+        );
+        return;
+    }
     if open.kind == VestMenuKind::Storage {
         // Storage menu: real stacks move between the cursor and the vest's
         // storage half. `RejectVestPlacement` is upstream's `mayPlace`: a
@@ -1595,32 +2062,7 @@ pub fn on_menu_clicked(
             }
         }
         FilterClick::ClearTemplate { filter_index } => {
-            let Some(global) = filter_menu_global_slot(filter_index, open.banks) else {
-                return;
-            };
-            if !acting_vest_ok(host, player, &open.vest) {
-                return;
-            }
-            let cleared = host.transaction(|host, tx| {
-                if !acting_vest_ok(host, player, &open.vest) {
-                    return Err(());
-                }
-                if set_slot(host, tx, &open.vest, global, None) {
-                    Ok::<(), ()>(())
-                } else {
-                    Err(())
-                }
-            });
-            if cleared.is_ok() {
-                refresh_vest_menu(
-                    host,
-                    event.uuid,
-                    event.window,
-                    &open.vest,
-                    open.banks,
-                    VestMenuKind::Filters,
-                );
-            }
+            execute_clear_template(host, player, &open, event.uuid, event.window, filter_index);
         }
         FilterClick::PickUp
         | FilterClick::PutDown

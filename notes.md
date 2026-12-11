@@ -119,7 +119,7 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
 | save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
-| Curios slot / keybinds / radial / filter GUI | partial (0.1.12) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template), the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) and **menu quick-move** (shift-click both directions in storage, vest refused; filter menu moves nothing but clears a template) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`, `tools/e2e-quickmove.sh`); remaining click modes 2/3/4/5/6 move nothing; radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
+| Curios slot / keybinds / radial / filter GUI | partial (0.1.12) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template), the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) and **menu quick-move** (shift-click both directions in storage, vest refused; filter menu moves nothing but clears a template) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`, `tools/e2e-quickmove.sh`, `tools/e2e-clickmodes.sh`); click modes 2/3/4/6 tested in 0.1.13 (see the click-modes section), drag (5) `blocked(ctl-quick-craft-drag)`; radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
 | `vest_id` component | not ported | upstream copies a `vest_id` onto the upgraded stack; this port never had the component (deviation) |
 | tier upgrade contents (gap 4) | tested (0.1.7) | bank 7 dirt + a stone template in a leather vest, craft iron in a real table: `take 0` → `took 7 from vest slot 0`, and `restock` moves stone `5 -> 0` while leaving dirt `13 -> 13` (template remapped to iron's filter base); empty-vest control `slot 0 empty`; `SELFTEST=upgrade` inverts to `EXIT:1` (`tools/e2e-upgrade.sh`) |
@@ -427,29 +427,98 @@ filter screen (`e2e-screen-default.log` PASS + `SELFTEST=screen` inverted), swap
 Publishable: **yes** — LGPL-3.0-only rank 1 with the complete corresponding source in the
 package (not published in this slice).
 
+## Slice — remaining vanilla click modes in both menus, gap 5 remainder (0.1.13, pin 11cd443)
+
+**Gauge (re-measured, `evidence/utilityvest/clickmodes-11cd443/gauge.log`).** Pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + mixins `e59da909…`. ClickType ids from the
+pin's `menu_clicked` mode field: SWAP=2, CLONE=3, THROW=4, QUICK_CRAFT=5, PICKUP_ALL=6.
+Per-mode `horizon-ctl` sendability: SWAP via hover + digit-key tap, THROW via Q / Ctrl+Q,
+CLONE via middle click, PICKUP_ALL via two back-to-back window-event clicks (`click-slot`
+bypasses the inventory double-click detector). Drag: zero mode-5 ops reach the server
+across three sender variants (probes in `drag-probe.log`/`drag-probe2.log`/`probe*.log`);
+a drag over storage slots degenerates to a one-slot putdown, so mode 5 has no pure plan
+and moves nothing — `blocked(ctl-quick-craft-drag)`.
+
+**Implementation.** Runtime: `SWAP_MODE`/`CLONE_MODE`/`THROW_MODE`/`QUICK_CRAFT_MODE`/
+`PICKUP_ALL_MODE` + `is_swap`/`is_clone`/`is_throw`/`is_drag`/`is_pickup_all`;
+`swap_plan` (button 0..8/40, self-swap and armour targets refused, a vest from the hotbar
+never lands in a storage slot — upstream `mayPlace`); `throw_plan` (empty cursor only:
+button 0 drops one, button 1 the whole clicked stack); `clone_plan` (creative only,
+empty cursor, full stack at capacity); `pickup_all_plan` (same-item gather in menu
+order, full stacks only in the second pass, unpickable slots never give); `filter_click`
+branches per upstream `UVFilterMenu.clicked` (SWAP/PICKUP_ALL on a filter slot follow the
+pickup branch — set with a carried stack, clear with an empty cursor, vest cursor does
+nothing; CLONE/THROW/drag on a filter slot clear the template). Glue executes the plans
+through the same checked acting-player-scoped transactions (THROW via
+`PlayerRef::drop_stack`). Per-item stack limits are simplified to vest=1, else 64 (the
+port's existing simplification, recorded deviation). Package **0.1.13**; nothing published
+here (orchestrator appends to PR #1880; the #1880 entry surgery stays orchestrator-owned).
+
+**TDD red -> green.** `clickmodes-11cd443/unit-red.log`: exit 101 (mode constants/plans
+missing). Green on final bytes: `test result: ok. 65 passed; 0 failed` (was 57),
+clippy `-D warnings` exit 0, `fmt --check` exit 0 (`unit-resume.log`, `clippy-resume.log`,
+`fmt-resume.log`; `BUILD_LOCAL=1` for the fmt step and the local packaging builds only —
+the remote fmt step does not pull formatted sources back, and the package build must copy
+its archive to the port root inside the lease; every other step ran with `BUILD_LOCAL`
+unset, offscreen e2e local by the runner guard).
+
+| Mode | Storage menu | Filter menu |
+|---|---|---|
+| SWAP=2 | tested: hover dirt slot + digit tap exchanged storage/hotbar stacks (storage slot 300 = stone x6 persisted through close+take, hotbar = dirt x7); vest SWAP into storage refused (0 vests in storage, count unchanged) | tested: empty-cursor SWAP cleared the template, loose dirt unchanged |
+| THROW=4 | tested: Q dropped exactly one (loose stone 6 -> 5, ground +1); Ctrl+Q dropped the whole stack (cobble 3 -> 0, ground 3); from a storage slot (banked dirt 7 -> 6, ground +1) | tested: cleared the template, dropped nothing |
+| CLONE=3 | tested: creative middle-click filled the cursor with dirt x64, banked stack unchanged; refused in survival (cursor stayed empty) | tested: cleared the template, cloned nothing |
+| PICKUP_ALL=6 | tested: double click gathered 3 carried + 6 + 55 to a full cursor x64 (9 left banked), close settled loose dirt 64 | tested: set the x1 template, cursor dirt x64 unconsumed |
+| QUICK_CRAFT=5 (drag) | `blocked(ctl-quick-craft-drag)`: no sender variant delivers a multi-slot drag into a mod menu at this pin; the observed degenerate one-slot putdown conserved the whole stack (second drag slot empty) and is asserted as such | `blocked(ctl-quick-craft-drag)` (same sender gap; the filter branch itself is coded `ClearTemplate` beside THROW/CLONE but cannot be driven) |
+
+**In-game proof** (`tools/e2e-clickmodes.sh`, `--offscreen`, parsed `ctl screen`/
+`ctl inventory` only, no screenshot claimed). Default (`e2e-clickmodes-default.log`, PASS,
+`EXIT:0`): the per-mode assertions in the table above. Six inversions, each `FAIL` +
+`EXIT:1`: `SELFTEST=swap` (the SWAP exchanged dirt x7 with stone x6 and take 0 returned
+stone 6), `SELFTEST=throw` (THROW dropped exactly one stone: loose 5, ground +1),
+`SELFTEST=clone` (CLONE filled the cursor with dirt x64, banked stack left),
+`SELFTEST=pickup-all` (gathered to a full cursor, 9 left banked),
+`SELFTEST=drag` (the drag degenerated to a conserved whole-stack putdown),
+`SELFTEST=filter-modes` (filter SWAP cleared the template and moved no loose dirt) —
+logs `e2e-clickmodes-selftest-<mode>.log`. One transient pickup-all flake on the first
+inversion attempt (`e2e-clickmodes-selftest-pickup-all-run1-flake.log`, a gather race) was
+rerun green as `e2e-clickmodes-selftest-pickup-all.log`; both kept. Prior legs green on
+the same bytes, logged fresh in `clickmodes-11cd443/prior-e2e-*.log`: inventory/use,
+filter screen, swap keys, restock keys, atomic, upgrade — each default PASS/`EXIT:0` and
+each `SELFTEST` inverted/`EXIT:1`.
+
+**Package.** `ports/utilityvest/utilityvest.hmod` — **85,171 bytes**, SHA-256
+`a4e702e452824bb406c9bd03cbadc7e3760f59c1d1a868e0af9d227e14e8cafc` (43 entries, no packed
+`Cargo.lock`; `rm -f Cargo.lock` before each build; build ×2 byte-identical; packed files
+byte-identical to the tree apart from the generated `uses.json`).
+`cargo horizon-mod check` exit 0, `fits --build 11cd443…` exit 0 ("11cd443 made for"),
+`verify-sdk-package.py` 1/1. Changelog 0.1.13: SWAP/THROW/CLONE/PICKUP_ALL in both vest
+menus; drag stays `blocked(ctl-quick-craft-drag)`. Publishable: **yes** — LGPL-3.0-only
+rank 1 with the complete corresponding source in the package (not published in this slice).
+
 ## Next slice
 
-**Family:** the remaining vanilla click modes in both vest menus (SWAP=2 hotbar-swap,
-THROW=4, PICKUP_ALL=6, drag/QUICK_CRAFT=5, CLONE=3) — `storage_click`/`filter_click` still
-answer `Nothing` for every mode except 0 (pickup) and 1 (quick-move, 0.1.12); upstream's
-`UVVestMenu.clicked` special-cases only filter slots, so the rest is vanilla `clicked`
-semantics over the same checked moves.
+**Family:** re-check the two recorded blockers at the next pin — drag/QUICK_CRAFT
+(`blocked(ctl-quick-craft-drag)`) and the gui-key toggle-close (still client-side only, a
+deviation), plus the radial/wheel (`blocked(radial-screen)`): a pin that grows a
+multi-slot drag sender for mod menus, a client screen-state read, or a mod-owned client
+screen opener unblocks them; none exists at `11cd443`.
 
 **Exact gap line:** coverage row "Curios slot / keybinds / radial / filter GUI" remainder —
-modes 2/3/4/5/6 move nothing in the 0.1.12 screens; radial/wheel stay
-`blocked(radial-screen)` and the gui-key toggle-close stays a recorded deviation until a pin
-grows a client screen reader.
+mode 5 moves nothing (degenerate putdown only), the gui key cannot toggle-close an open
+vest menu, radial/wheel stay `blocked(radial-screen)`; the `vest_id` component remains not
+ported (deviation).
 
-**Why it fits the tier:** `machines` tier is menus/screens; both screens, click plans and the
-checked-move execution exist, so each remaining mode is the same shape (a pure plan branch +
-checked moves, vest placement refused by the same `mayPlace` rule). Gate first on
-`horizon-ctl click-slot` expressibility for each mode (it sends left/right/shift today): a
-mode the control client cannot send is `blocked(ctl-click-mode)` with grep evidence, not a
-guess — implement only the modes that can be both sent and parsed back.
+**Why it fits the tier:** `machines` tier screens again — both screens and every other
+click plan exist, so each unblock is the same shape (a pure plan branch for drags over
+storage slots / a screen-state read for toggle-close) with the vest `mayPlace` refusal
+already proven per mode in 0.1.13. Gate first on the pin's ctl/client surface (grep the
+surface for a drag sender into mod menus and a screen reader/opener); unsendable stays
+`blocked(<symbol>)` with grep evidence, never a guess.
 
-**In-game assertion that proves it:** for each newly supported mode, drive it in the storage
-screen with parsed `ctl screen`/`ctl inventory` (e.g. number-key SWAP exchanges the clicked
-storage slot with the named hotbar slot, counts conserved both ways; THROW drops exactly the
-clicked stack to ground entities; vest targets refused), with a `SELFTEST=<mode>` leg
-inverting the moved-count assertion to `EXIT:1`. Re-check at the next pin whether a
-mod-owned client screen opener landed (would unblock the radial).
+**In-game assertion that proves it:** if a drag sender lands, drive a drag of a carried
+x8 stack across two empty storage slots in the storage screen and assert the parsed split
+(e.g. 4 + 4, conserved, vest drags refused) with `SELFTEST=drag` inverting to `EXIT:1`;
+if a screen-state read lands, tap the gui key with the filter screen open and assert
+`ctl screen` reports no open menu (and the worn vest restored), `SELFTEST=toggle-close`
+inverting to `EXIT:1`. Re-check `surface.json` for `set_screen`/`open_screen`/drag handles
+at the next pin before scheduling either.
