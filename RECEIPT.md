@@ -1,11 +1,11 @@
-# Package receipt — utilityvest 0.1.13
+# Package receipt — utilityvest 0.1.14
 
 | field | value |
 |---|---|
-| version | `0.1.13` |
+| version | `0.1.14` |
 | file | `utilityvest.hmod` |
-| bytes | 85,171 |
-| sha256 | `a4e702e452824bb406c9bd03cbadc7e3760f59c1d1a868e0af9d227e14e8cafc` |
+| bytes | 87,962 |
+| sha256 | `21b82556fd909776bc3e450cc7f94ddbd052104b3ce4d8dc9c13a15dfba85725` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |

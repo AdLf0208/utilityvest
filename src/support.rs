@@ -14,11 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Flow, Host,
-    HostSide, HostTransaction, InteractionResult, ItemPart, ItemPlace, ItemResource, ItemStack,
-    KeyRegistration, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking,
-    PlayerRef, RegisterCommandsEvent, Registrar, RunModCommandEvent, ServerHost, Text, Transaction,
-    UseItemEvent, backend_of,
+    ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Compound, Flow,
+    Host, HostSide, HostTransaction, Identifier, InteractionResult, ItemPart, ItemPlace,
+    ItemResource, ItemStack, KeyRegistration, MenuClickedEvent, MenuClosedEvent, MenuRef,
+    MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RunModCommandEvent,
+    ServerHost, Tag, Text, Transaction, UseItemEvent, backend_of,
 };
 
 use crate::runtime::{
@@ -26,20 +26,21 @@ use crate::runtime::{
     MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT, SAVE_KEY_ID,
     SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
     binding_presses, can_receive, clone_plan, container_slot_count, filter_click, filter_ids_of,
-    filter_menu_global_slot, filter_menu_rows, gui_key_command, is_clone, is_pickup_all, is_swap,
-    is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan, restock_key_command,
-    restock_plan, save_load_key_command, save_plan, slots_for, storage_click, storage_half_of,
+    filter_menu_rows, filter_menu_template_index, gui_key_command, is_clone, is_pickup_all,
+    is_swap, is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan, restock_key_command,
+    restock_plan, save_load_key_command, save_plan, slots_for, storage_click,
     storage_menu_global_slot, storage_menu_rows, swap_index, swap_key_command, swap_key_presses,
-    swap_plan, throw_plan, upgrade_carry, upgrade_tier, use_open_kind,
+    swap_plan, templates_carry, throw_plan, upgrade_carry, upgrade_tier, use_open_kind,
 };
 
 /// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
 const BODY_SLOT: u32 = 41;
 
-/// Declare each vest item's container: two `banks * 9` handlers (filters then storage),
-/// copied from upstream `UVRegistry`'s `maxBanks` (1 to 5). The pin registers one item
-/// container provider per item and the game reads its first slot count, so the two
-/// upstream `ComponentItemHandler`s are two disjoint halves of that one registration.
+/// Declare each vest item's container: `banks * 9` **storage** slots, copied from upstream
+/// `UVRegistry`'s `maxBanks` (1 to 5). Filter templates are item ids/counts in the vest
+/// stack's `minecraft:custom_data` (`utilityvest_filters`), never container slots: a
+/// template written into `minecraft:container` without consuming its source would spill
+/// as minted items when the vest is destroyed (#1880, fixed in 0.1.14).
 pub fn declare(r: &mut dyn Registrar, menus: &Arc<Mutex<OpenMenus>>) {
     for id in VEST_IDS {
         let key = r.item_key(id);
@@ -375,8 +376,119 @@ fn nest(place: &ItemPlace, slot: usize) -> ItemPlace {
     }
 }
 
-/// Read `slots` nested container slots as plain `(item id, count)` stacks. Used both for
-/// the lower (storage) half and, with the full slot count, for the whole container.
+/// The vest stack's `minecraft:custom_data` component id and the key inside it holding the
+/// filter templates (item ids/counts, never items — see [`declare`]).
+const CUSTOM_DATA_COMPONENT: &str = "minecraft:custom_data";
+const TEMPLATES_KEY: &str = "utilityvest_filters";
+
+/// The templates of one vest stack as plain `(item id, count)` stacks, `banks * 9` entries
+/// (missing or malformed entries read as empty). Templates carry counts because `load`
+/// restores each template's named count.
+fn templates_of_stack(stack: &ItemStack, banks: u8) -> Vec<Option<SlotStack>> {
+    let mut templates = vec![None; usize::from(banks) * HOTBAR_SLOTS];
+    let Some(Tag::Compound(outer)) = stack
+        .components()
+        .and_then(|patch| patch.as_nbt().get(&CUSTOM_DATA_COMPONENT.into()))
+    else {
+        return templates;
+    };
+    let Some(Tag::Compound(inner)) = outer.get(&TEMPLATES_KEY.into()) else {
+        return templates;
+    };
+    let Some(Tag::List(entries)) = inner.get(&"templates".into()) else {
+        return templates;
+    };
+    for (index, entry) in entries.iter().enumerate().take(templates.len()) {
+        templates[index] = match entry {
+            Tag::Compound(template) => {
+                let item = match template.get(&"id".into()) {
+                    Some(Tag::String(id)) => id.to_string_lossy(),
+                    _ => continue,
+                };
+                let count = match template.get(&"count".into()) {
+                    Some(Tag::Int(count)) => u32::try_from(*count).unwrap_or(0),
+                    Some(Tag::Long(count)) => u32::try_from(*count).unwrap_or(0),
+                    _ => 0,
+                };
+                (count > 0 && !item.is_empty()).then(|| SlotStack::new(&item, count))
+            }
+            _ => None,
+        };
+    }
+    templates
+}
+
+/// `stack` with its templates replaced (every other `custom_data` key and component kept).
+fn with_templates(stack: &ItemStack, templates: &[Option<SlotStack>]) -> Option<ItemStack> {
+    let mut outer = match stack
+        .components()
+        .and_then(|patch| patch.as_nbt().get(&CUSTOM_DATA_COMPONENT.into()))
+    {
+        Some(Tag::Compound(data)) => data.clone(),
+        _ => Compound::new(),
+    };
+    let entries: Vec<Tag> = templates
+        .iter()
+        .map(|template| match template {
+            Some(template) => {
+                let mut entry = Compound::new();
+                entry.insert("id".into(), Tag::String(template.item.as_str().into()));
+                entry.insert(
+                    "count".into(),
+                    Tag::Int(i32::try_from(template.count).unwrap_or(i32::MAX)),
+                );
+                Tag::Compound(entry)
+            }
+            None => Tag::String("".into()),
+        })
+        .collect();
+    let mut inner = Compound::new();
+    inner.insert("templates".into(), Tag::List(entries));
+    outer.insert(TEMPLATES_KEY.into(), Tag::Compound(inner));
+    let mut patch = Compound::new();
+    patch.insert(CUSTOM_DATA_COMPONENT.into(), Tag::Compound(outer));
+    let mut next = stack.clone();
+    next.apply_components(&patch).ok()?;
+    Some(next)
+}
+
+/// The display stack one template names, built fresh for a menu slot (a template is an
+/// id/count pair, never an item; the menu shows it, clicks never move it as an item).
+fn template_display_stack(host: &dyn Host, template: &Option<SlotStack>) -> Option<ItemStack> {
+    let template = template.as_ref()?;
+    let key = host.item_key(&Identifier::parse(&template.item).ok()?)?;
+    ItemStack::new(key, template.count.max(1))
+}
+
+/// The main-inventory slot number of a `PlayerSlot` place, for writing the vest stack
+/// itself (its custom data) back where it sits.
+fn player_slot_of(place: &ItemPlace) -> Option<u32> {
+    let ItemPlace::PlayerSlot { slot, .. } = place else {
+        return None;
+    };
+    u32::try_from(*slot).ok()
+}
+
+/// Replace the templates of the vest at `place` inside `tx` (one stack write, checked
+/// by the caller aborting the transaction on `false`).
+fn write_templates(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    player: PlayerRef,
+    place: &ItemPlace,
+    templates: &[Option<SlotStack>],
+) -> bool {
+    let _ = tx;
+    let (Some(current), Some(slot)) = (place.stack(host), player_slot_of(place)) else {
+        return false;
+    };
+    let Some(next) = with_templates(&current, templates) else {
+        return false;
+    };
+    player.set_inventory_slot(host, slot, Some(next)).is_ok()
+}
+
+/// Read `slots` nested container slots as plain `(item id, count)` stacks (storage).
 fn read_slots(
     host: &mut dyn ServerHost,
     place: &ItemPlace,
@@ -390,31 +502,6 @@ fn read_slots(
             })
         })
         .collect()
-}
-
-/// Set one container slot to `stack` (empty clears it), inside `tx`. Returns whether
-/// the slot now holds exactly `stack`: a partial extract or insert is a failure the
-/// caller must abort the whole transaction on, never a silent partial write.
-fn set_slot(
-    host: &mut dyn ServerHost,
-    tx: &Transaction,
-    place: &ItemPlace,
-    slot: usize,
-    stack: Option<&ItemStack>,
-) -> bool {
-    let place = nest(place, slot);
-    if let Some(current) = place.stack(host) {
-        let resource = ItemResource::of(&current);
-        if place.extract(host, tx, &resource, current.count()) != current.count() {
-            return false;
-        }
-    }
-    if let Some(stack) = stack
-        && place.insert(host, tx, &ItemResource::of(stack), stack.count()) != stack.count()
-    {
-        return false;
-    }
-    true
 }
 
 /// Read the player's nine hotbar stacks (slot order 0..9) as owned stacks.
@@ -634,9 +721,10 @@ pub fn take(host: &mut dyn ServerHost, player: PlayerRef, slot: usize) -> String
     }
 }
 
-/// Copy the player's hotbar into one bank of the vest's **filter handler** (upstream
-/// `saveHotbar`). Templates are match-only: the source hotbar is left intact and no
-/// withdrawable item is minted, which is the root fix for reviewer #1880's duplication.
+/// Copy the player's hotbar into one bank of the vest's **templates** (upstream
+/// `saveHotbar`), stored as ids/counts in the vest's custom data. The source hotbar
+/// is left intact and no withdrawable item exists to mint — the root fix for
+/// reviewer #1880's duplication.
 pub fn save(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
     let Some((place, anchor)) = placed_vest(host, player) else {
         return "hold a vest".to_owned();
@@ -660,25 +748,30 @@ pub fn save(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
         return format!("bank {bank} out of range (1..={banks})");
     };
     let written = writes.iter().filter(|(_, stack)| stack.is_some()).count();
-    // The pure plan names the filter-half slots; the bytes written are the real hotbar
-    // stacks so components (and therefore `isSameItem` matching) survive the copy.
-    let targets: Vec<usize> = writes.into_iter().map(|(slot, _)| slot).collect();
     if !acting_vest_ok(host, player, &place) {
         finish_worn(host, player, anchor);
         return "unavailable player".to_owned();
     }
-    // Checked slot writes inside one transaction: a partial template write aborts the
-    // whole save instead of leaving a half-written bank behind a success reply.
+    // Templates are ids/counts in the vest's custom data: one checked stack write
+    // inside one transaction, so a refused write aborts the whole save instead of
+    // leaving a half-written bank behind a success reply. The hotbar itself is
+    // never touched — a template write consumes nothing.
     let result = host.transaction(|host, tx| {
         if !acting_vest_ok(host, player, &place) {
             return Err(());
         }
-        let mut ok = true;
-        for (offset, slot) in targets.into_iter().enumerate() {
-            let stack = hotbar.get(offset).and_then(Option::as_ref);
-            ok = set_slot(host, tx, &place, slot, stack) && ok;
+        let Some(current) = place.stack(host) else {
+            return Err(());
+        };
+        let mut templates = templates_of_stack(&current, banks);
+        for (index, stack) in &writes {
+            templates[*index] = stack.clone();
         }
-        if ok { Ok::<(), ()>(()) } else { Err(()) }
+        if write_templates(host, tx, player, &place, &templates) {
+            Ok::<(), ()>(())
+        } else {
+            Err(())
+        }
     });
     finish_worn(host, player, anchor);
     if result.is_err() {
@@ -701,16 +794,15 @@ pub fn load(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
     };
     let total = container_slot_count(&id).unwrap_or(0) as usize;
     let container = read_slots(host, &place, total);
-    let storage = storage_half_of(&container, banks);
-    let templates = filter_ids_of(&container, banks);
-    // `load` needs the template *stacks* (each count is the amount to restore), so rebuild them
-    // from the same upper half `filter_ids_of` reads rather than re-reading the world.
-    let template_stacks: Vec<Option<SlotStack>> = container
-        .iter()
-        .skip(templates.len())
-        .take(templates.len())
-        .cloned()
-        .collect();
+    let storage = container;
+    // `load` needs the template ids/counts (each count is the amount to restore), read
+    // from the vest stack's custom data — never from the container, which holds
+    // storage only.
+    let Some(vest_stack) = place.stack(host) else {
+        finish_worn(host, player, anchor);
+        return "hold a vest".to_owned();
+    };
+    let template_stacks = templates_of_stack(&vest_stack, banks);
     let hotbar = hotbar_stacks(host, player);
     let plain_hotbar: Vec<Option<SlotStack>> = hotbar
         .iter()
@@ -859,9 +951,10 @@ pub fn load(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
     format!("loaded bank {bank}: {filled} hotbar stack(s), returned old hotbar")
 }
 
-/// Move every inventory stack named by the vest's **filter handler** into its storage
-/// handler (upstream `collectItems`). An empty filter set matches everything; otherwise
-/// only item ids named by `save` are moved, independently of what storage currently holds.
+/// Move every inventory stack named by the vest's **templates** into its storage
+/// container (upstream `collectItems`). An empty template set matches everything;
+/// otherwise only item ids named by `save` are moved, independently of what storage
+/// currently holds.
 pub fn restock(host: &mut dyn ServerHost, player: PlayerRef) -> String {
     let Some((place, anchor)) = placed_vest(host, player) else {
         return "hold a vest".to_owned();
@@ -872,8 +965,12 @@ pub fn restock(host: &mut dyn ServerHost, player: PlayerRef) -> String {
     };
     let total = container_slot_count(&id).unwrap_or(0) as usize;
     let container = read_slots(host, &place, total);
-    let filters = filter_ids_of(&container, banks);
-    let storage = storage_half_of(&container, banks);
+    let storage = container;
+    let Some(vest_stack) = place.stack(host) else {
+        finish_worn(host, player, anchor);
+        return "hold a vest".to_owned();
+    };
+    let filters = filter_ids_of(&templates_of_stack(&vest_stack, banks));
     let Some(inventory) = player.inventory_slots(host) else {
         finish_worn(host, player, anchor);
         return "no inventory".to_owned();
@@ -1104,12 +1201,23 @@ fn fresh_upgrade_slot(host: &dyn Host, player: PlayerRef, result_id: &str) -> Op
         .inventory_slots(host)?
         .iter()
         .find_map(|(slot, stack)| {
+            let banks = vest_at_fresh(host, stack);
             (stack.item().id(host) == result_id
                 && stack.count() == 1
                 && container_slots(host, stack)
-                    .is_none_or(|slots| slots.iter().all(Option::is_none)))
+                    .is_none_or(|slots| slots.iter().all(Option::is_none))
+                && banks.is_none_or(|banks| {
+                    templates_of_stack(stack, banks).iter().all(Option::is_none)
+                }))
             .then_some(*slot)
         })
+}
+
+/// The bank count of a vest stack, for the fresh-upgrade emptiness check.
+fn vest_at_fresh(host: &dyn Host, stack: &ItemStack) -> Option<u8> {
+    let id = stack.item().id(host);
+    let tier = VEST_IDS.iter().position(|vest| *vest == id)?;
+    Some(BANKS[tier])
 }
 
 /// The slots of one item of `stack` (its `minecraft:container`), through the
@@ -1218,12 +1326,18 @@ pub fn on_item_crafted(
     let Some(carry) = upgrade_carry(&plain, BANKS[lower], BANKS[upper]) else {
         return;
     };
-    if carry.is_empty() {
+    let lower_templates = templates_of_stack(input_vest, BANKS[lower]);
+    let Some(carried_templates) = templates_carry(&lower_templates, BANKS[lower], BANKS[upper])
+    else {
+        return;
+    };
+    if carry.is_empty() && carried_templates.iter().all(Option::is_none) {
         return;
     }
-    // Build the upgraded stack on the taken one. Each insert is checked whole:
-    // a slot that takes only part of its stack drops the entire carry instead
-    // of landing a half-remapped vest.
+    // Build the upgraded stack on the taken one. Each storage insert is checked
+    // whole: a slot that takes only part of its stack drops the entire carry
+    // instead of landing a half-remapped vest. Templates ride in custom data at
+    // the same indices, widened to the upper tier's window.
     let mut prepared = result_stack.clone();
     for (upper_slot, lower_slot) in carry {
         let Some(real) = lower_slots.get(lower_slot).and_then(Option::as_ref) else {
@@ -1236,6 +1350,10 @@ pub fn on_item_crafted(
             _ => return,
         }
     }
+    let Some(with_carried) = with_templates(&prepared, &carried_templates) else {
+        return;
+    };
+    prepared = with_carried;
     // A shift-click put the taken stack straight into the inventory; a normal
     // click leaves it on the cursor, where the pending queue finds it once the
     // player sets it down (see the module note above).
@@ -1298,26 +1416,44 @@ impl ItemPart for VestUse {
     }
 }
 
-/// The container slot menu index `index` shows for `kind`'s half.
+/// The container slot menu index `index` shows for the storage half.
 fn half_global_slot(kind: VestMenuKind, index: usize, banks: u8) -> Option<usize> {
     match kind {
-        VestMenuKind::Filters => filter_menu_global_slot(index, banks),
+        VestMenuKind::Filters => None,
         VestMenuKind::Storage => storage_menu_global_slot(index, banks),
     }
 }
 
-/// The menu's items: the vest's half for `kind` as real stacks.
+/// The menu's items. Storage shows the vest's real container stacks; filters show
+/// display stacks built from the template ids/counts in custom data (a template is
+/// never an item in the container, so nothing here can be withdrawn or spilled).
 fn vest_menu_items(
     host: &mut dyn ServerHost,
     place: &ItemPlace,
     banks: u8,
     kind: VestMenuKind,
 ) -> Vec<Option<ItemStack>> {
-    (0..usize::from(banks) * HOTBAR_SLOTS)
-        .map(|index| {
-            half_global_slot(kind, index, banks).and_then(|global| nest(place, global).stack(host))
-        })
-        .collect()
+    match kind {
+        VestMenuKind::Storage => (0..usize::from(banks) * HOTBAR_SLOTS)
+            .map(|index| {
+                half_global_slot(kind, index, banks)
+                    .and_then(|global| nest(place, global).stack(host))
+            })
+            .collect(),
+        VestMenuKind::Filters => {
+            let templates = place
+                .stack(host)
+                .map(|stack| templates_of_stack(&stack, banks))
+                .unwrap_or_default();
+            (0..usize::from(banks) * HOTBAR_SLOTS)
+                .map(|index| {
+                    filter_menu_template_index(index, banks)
+                        .and_then(|template| templates.get(template))
+                        .and_then(|template| template_display_stack(host, template))
+                })
+                .collect()
+        }
+    }
 }
 
 /// Open `kind`'s menu for the acting player's vest (upstream's menus: every
@@ -1451,7 +1587,11 @@ fn slot_place_and_stack(
     region: MenuRegion,
 ) -> Option<(ItemPlace, Option<ItemStack>)> {
     let place = match region {
-        MenuRegion::Filter(index) => nest(&open.vest, filter_menu_global_slot(index, open.banks)?),
+        // A filter slot has no item place: templates are ids/counts in custom
+        // data. The vest's own place stands in so snapshot callers have a value;
+        // filter entries are never move sources or destinations (the new-mode
+        // dispatch excludes filter slots and pickup-all marks them unpickable).
+        MenuRegion::Filter(_) => open.vest.clone(),
         MenuRegion::Storage(index) => {
             nest(&open.vest, storage_menu_global_slot(index, open.banks)?)
         }
@@ -1460,7 +1600,17 @@ fn slot_place_and_stack(
             slot: index,
         },
     };
-    let stack = place.stack(host);
+    let stack = match region {
+        MenuRegion::Filter(index) => {
+            let template_index = filter_menu_template_index(index, open.banks)?;
+            let vest_stack = place.stack(host)?;
+            let templates = templates_of_stack(&vest_stack, open.banks);
+            templates
+                .get(template_index)
+                .and_then(|template| template_display_stack(host, template))
+        }
+        _ => place.stack(host),
+    };
     Some((place, stack))
 }
 
@@ -1475,7 +1625,7 @@ fn execute_clear_template(
     window: i32,
     filter_index: usize,
 ) {
-    let Some(global) = filter_menu_global_slot(filter_index, open.banks) else {
+    let Some(template_index) = filter_menu_template_index(filter_index, open.banks) else {
         return;
     };
     if !acting_vest_ok(host, player, &open.vest) {
@@ -1485,7 +1635,15 @@ fn execute_clear_template(
         if !acting_vest_ok(host, player, &open.vest) {
             return Err(());
         }
-        if set_slot(host, tx, &open.vest, global, None) {
+        let Some(current) = open.vest.stack(host) else {
+            return Err(());
+        };
+        let mut templates = templates_of_stack(&current, open.banks);
+        let Some(slot) = templates.get_mut(template_index) else {
+            return Err(());
+        };
+        *slot = None;
+        if write_templates(host, tx, player, &open.vest, &templates) {
             Ok::<(), ()>(())
         } else {
             Err(())
@@ -2027,16 +2185,15 @@ pub fn on_menu_clicked(
             host.close_menu(event.uuid);
         }
         FilterClick::SetTemplate { filter_index } => {
-            let (Some(template_from), Some(global)) = (
+            let (Some(template_from), Some(template_index)) = (
                 cursor.as_ref(),
-                filter_menu_global_slot(filter_index, open.banks),
+                filter_menu_template_index(filter_index, open.banks),
             ) else {
                 return;
             };
-            let mut template = template_from.clone();
-            if template.set_count(1).is_err() {
-                return;
-            }
+            // The template is the cursor item's id with count one, in custom data:
+            // the cursor stack itself is never consumed or moved.
+            let template = SlotStack::new(&template_from.item().id(&*host), 1);
             if !acting_vest_ok(host, player, &open.vest) {
                 return;
             }
@@ -2044,7 +2201,15 @@ pub fn on_menu_clicked(
                 if !acting_vest_ok(host, player, &open.vest) {
                     return Err(());
                 }
-                if set_slot(host, tx, &open.vest, global, Some(&template)) {
+                let Some(current) = open.vest.stack(host) else {
+                    return Err(());
+                };
+                let mut templates = templates_of_stack(&current, open.banks);
+                let Some(slot) = templates.get_mut(template_index) else {
+                    return Err(());
+                };
+                *slot = Some(template.clone());
+                if write_templates(host, tx, player, &open.vest, &templates) {
                     Ok::<(), ()>(())
                 } else {
                     Err(())
@@ -2223,7 +2388,12 @@ fn execute_cursor_move(
                 };
                 let slot_resource = ItemResource::of(in_slot);
                 let carried_resource = ItemResource::of(carried);
+                // Extract BOTH stacks before inserting either: without extracting
+                // the carried stack from the cursor (`to`), the insert below left
+                // the carried stack on the cursor AND in the slot — a full-stack
+                // duplication on every swap click (#1880, fixed in 0.1.14).
                 from.extract(host, tx, &slot_resource, in_slot.count()) == in_slot.count()
+                    && to.extract(host, tx, &carried_resource, carried.count()) == carried.count()
                     && from.insert(host, tx, &carried_resource, carried.count()) == carried.count()
                     && to.insert(host, tx, &slot_resource, in_slot.count()) == in_slot.count()
             }

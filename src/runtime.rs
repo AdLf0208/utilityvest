@@ -79,11 +79,14 @@ fn handler_slots(banks: u8) -> usize {
     usize::from(banks) * HOTBAR_SLOTS
 }
 
-/// The container registered for a vest holds **two** handlers' worth of slots: upstream's
-/// `filters` and `storage` `ComponentItemHandler`s (0.1.2 registered only one). Storage is
-/// the lower half so the already-proven `take`/`swap` slot numbers do not move.
+/// The container registered for a vest holds **storage only** (`banks * 9` slots).
+/// Filter templates are item ids/counts in the vest's `minecraft:custom_data`, never
+/// container slots: templates are written without consuming their sources, so a
+/// template stack in `minecraft:container` would be minted as a real item when the
+/// vest is destroyed and its container contents spill (#1880, fixed in 0.1.14; the
+/// 0.1.3–0.1.13 two-half registration spilled templates exactly that way).
 pub fn container_slot_count(id: &str) -> Option<u32> {
-    slots_for(id).map(|slots| slots * 2)
+    slots_for(id)
 }
 
 /// A storage slot in the lower handler half: hotbar index `offset` of `bank` (1-based).
@@ -92,32 +95,21 @@ pub fn storage_slot(bank: u8, offset: usize, banks: u8) -> Option<usize> {
         .and_then(|(start, end)| (start + offset < end).then_some(start + offset))
 }
 
-/// A filter-template slot in the upper handler half. Only `save` writes here; `take`, `store`
-/// and `swap` never address this half, so a template can never be withdrawn as an item.
-pub fn filter_slot(bank: u8, offset: usize, banks: u8) -> Option<usize> {
-    bank_range(bank, banks).and_then(|(start, end)| {
-        (start + offset < end).then_some(handler_slots(banks) + start + offset)
-    })
+/// A filter-template index in the template store (item ids/counts in custom data),
+/// hotbar index `offset` of `bank` (1-based). Only `save` and the filter menu write
+/// templates; the container never holds them, so `take`, `store` and `swap` can
+/// never address one and destroying the vest spills none.
+pub fn template_slot(bank: u8, offset: usize, banks: u8) -> Option<usize> {
+    bank_range(bank, banks)
+        .and_then(|(start, end)| (start + offset < end).then_some(start + offset))
 }
 
-/// The template ids of the upper (filter) handler, one option per slot. Restock matches
-/// against these, never against what is currently stored.
-pub fn filter_ids_of(container: &[Option<SlotStack>], banks: u8) -> Vec<Option<String>> {
-    let base = handler_slots(banks);
-    container
+/// The template ids of the template store, one option per template index. Restock
+/// matches against these, never against what is currently stored.
+pub fn filter_ids_of(templates: &[Option<SlotStack>]) -> Vec<Option<String>> {
+    templates
         .iter()
-        .skip(base)
-        .take(handler_slots(banks))
         .map(|slot| slot.as_ref().map(|stack| stack.item.clone()))
-        .collect()
-}
-
-/// The stacks of the lower (storage) handler, one option per slot.
-pub fn storage_half_of(container: &[Option<SlotStack>], banks: u8) -> Vec<Option<SlotStack>> {
-    container
-        .iter()
-        .take(handler_slots(banks))
-        .cloned()
         .collect()
 }
 
@@ -188,23 +180,26 @@ pub fn restock_plan(
     moves
 }
 
-/// Plan `saveHotbar`: the nine `(slot, stack)` writes that copy the hotbar into the
-/// **filter handler's** `bank`. `None` for a bank above the vest's tier.
+/// Plan `saveHotbar`: the nine `(template_index, stack)` writes that copy the hotbar
+/// into the template store's `bank`. `None` for a bank above the vest's tier.
 pub fn save_plan(
     hotbar: &[Option<SlotStack>],
     bank: u8,
     banks: u8,
 ) -> Option<Vec<(usize, Option<SlotStack>)>> {
     (0..HOTBAR_SLOTS)
-        .map(|i| filter_slot(bank, i, banks).map(|slot| (slot, hotbar.get(i).cloned().flatten())))
+        .map(|i| {
+            template_slot(bank, i, banks).map(|index| (index, hotbar.get(i).cloned().flatten()))
+        })
         .collect()
 }
 
 /// Hotbar slots whose stack `save` must remove. Upstream writes the hotbar into a
 /// *separate filter handler* as match-only templates, so the source stacks stay.
-/// Since 0.1.3 this port has that second handler too: templates cannot be withdrawn,
-/// so `save` is a non-destructive write again. Kept as a named, tested rule so the
-/// 0.1.2 conserving-move workaround cannot be reinstated by accident.
+/// This port keeps templates as ids/counts in custom data (since 0.1.14): they are
+/// not items at all, so `save` is a non-destructive write and no template can ever
+/// be withdrawn or spilled. Kept as a named, tested rule so the 0.1.2
+/// conserving-move workaround cannot be reinstated by accident.
 pub fn save_source_slots(_hotbar: &[Option<SlotStack>]) -> Vec<usize> {
     Vec::new()
 }
@@ -452,13 +447,12 @@ pub fn upgrade_tier(
         .then_some((lower, upper))
 }
 
-/// Map a lower vest's filled container slots onto the upgraded vest's slots, as
-/// `(upper_slot, lower_slot)` pairs in lower-slot order. Storage keeps its index (the upper
-/// vest's storage half starts at 0 and is wider); the filter half moves to the upper vest's
-/// filter base, which sits further out because the upper tier has more banks. A verbatim
-/// component copy would leave leather's templates inside iron's storage half, withdrawable —
-/// this remap is what keeps them templates. `None` when the tiers do not ascend or `lower`
-/// is wider than a container of `lower_banks` banks.
+/// Map a lower vest's filled **storage** container slots onto the upgraded vest's
+/// slots, as `(upper_slot, lower_slot)` pairs in lower-slot order. Storage keeps its
+/// index (the upper vest's container starts at 0 and is wider). Templates are not
+/// container slots any more, so they carry separately in their own store (see
+/// [`templates_carry`]). `None` when the tiers do not ascend or `lower` is wider
+/// than a container of `lower_banks` banks.
 pub fn upgrade_carry(
     lower: &[Option<SlotStack>],
     lower_banks: u8,
@@ -467,24 +461,39 @@ pub fn upgrade_carry(
     if upper_banks <= lower_banks || lower_banks == 0 {
         return None;
     }
-    let lower_handler = handler_slots(lower_banks);
-    if lower.len() > 2 * lower_handler {
+    if lower.len() > handler_slots(lower_banks) {
         return None;
     }
-    let upper_handler = handler_slots(upper_banks);
     let mut carry = Vec::new();
     for (lower_slot, stack) in lower.iter().enumerate() {
         if stack.is_none() {
             continue;
         }
-        let upper_slot = if lower_slot < lower_handler {
-            lower_slot
-        } else {
-            upper_handler + (lower_slot - lower_handler)
-        };
-        carry.push((upper_slot, lower_slot));
+        carry.push((lower_slot, lower_slot));
     }
     Some(carry)
+}
+
+/// Carry a lower vest's templates onto the upgraded vest: template indices keep
+/// their place in the wider upper window (the new banks start empty), padded to
+/// `upper_banks * 9` entries. `None` when the tiers do not ascend or `lower` is
+/// wider than a template store of `lower_banks` banks.
+pub fn templates_carry(
+    lower: &[Option<SlotStack>],
+    lower_banks: u8,
+    upper_banks: u8,
+) -> Option<Vec<Option<SlotStack>>> {
+    if upper_banks <= lower_banks || lower_banks == 0 {
+        return None;
+    }
+    if lower.len() > handler_slots(lower_banks) {
+        return None;
+    }
+    let mut carried = vec![None; handler_slots(upper_banks)];
+    for (index, template) in lower.iter().enumerate() {
+        carried[index] = template.clone();
+    }
+    Some(carried)
 }
 
 /// The container slot `swap` targets: an explicit slot in range, or the first empty slot when
@@ -643,10 +652,10 @@ pub fn filter_menu_rows(banks: u8) -> Option<u8> {
     (1..=5).contains(&banks).then_some(banks)
 }
 
-/// The container slot of filter-menu index `index` (0-based over all banks):
-/// the menu shows the whole filter half, whose first slot follows storage.
-pub fn filter_menu_global_slot(index: usize, banks: u8) -> Option<usize> {
-    (index < handler_slots(banks)).then_some(handler_slots(banks) + index)
+/// The template index of filter-menu index `index` (0-based over all banks):
+/// the menu shows the whole template store, whose indices are the menu's own.
+pub fn filter_menu_template_index(index: usize, banks: u8) -> Option<usize> {
+    (index < handler_slots(banks)).then_some(index)
 }
 
 /// `ClickType.QUICK_MOVE`'s id in `menu_clicked`'s `mode` (shift-click):
@@ -1435,10 +1444,11 @@ mod tests {
         ];
         let got = save_plan(&hotbar, 2, 3).unwrap();
         assert_eq!(got.len(), 9);
-        // Three banks => 27 storage slots first; bank 2's templates start at 27 + 9.
-        assert_eq!(got[0], (36, stack("minecraft:stone", 3)));
-        assert_eq!(got[1], (37, None));
-        assert_eq!(got[2], (38, stack("minecraft:dirt", 2)));
+        // Templates are ids/counts in custom data, indexed by bank window only:
+        // bank 2's templates start at template index 9 (no container offset).
+        assert_eq!(got[0], (9, stack("minecraft:stone", 3)));
+        assert_eq!(got[1], (10, None));
+        assert_eq!(got[2], (11, stack("minecraft:dirt", 2)));
         assert_eq!(save_plan(&hotbar, 4, 3), None);
         assert_eq!(save_plan(&hotbar, 0, 3), None);
     }
@@ -1572,10 +1582,11 @@ mod tests {
         assert_eq!(plan.hotbar_after[0], None);
     }
 
-    /// Bank 5 of a netherite vest is still its own window: its templates are the nine slots
-    /// `filter_slot(5, ..)` names (81..90 in the container, `bank_range`-relative here) and its
-    /// storage is 36..45. The caller slices the bank's template window, as `support::load` does
-    /// with `filter_ids_of`, so `load_plan` sees nine templates whichever bank is asked for.
+    /// Bank 5 of a netherite vest is still its own window: its templates are the nine template
+    /// indices `template_slot(5, ..)` names (36..45 in template space) and its storage is
+    /// 36..45 in container space. The caller slices the bank's template window, as
+    /// `support::load` does with the templates it reads, so `load_plan` sees nine templates
+    /// whichever bank is asked for.
     #[test]
     fn load_of_bank_five_reads_its_own_template_and_storage_windows() {
         let mut storage = vec![None; 45];
@@ -1607,86 +1618,93 @@ mod tests {
         assert_eq!(swap_index(None, &[stack("minecraft:stone", 1)]), None);
     }
 
-    // --- 0.1.3: two handlers (filters + storage) on the same vest item ---
+    // --- 0.1.14: templates are ids/counts in custom data, never container slots ---
 
     #[test]
-    fn each_tier_registers_two_handlers_worth_of_slots() {
+    fn each_tier_registers_storage_slots_only_never_template_slots() {
+        // The registered `minecraft:container` holds REAL storage stacks only.
+        // Templates live as ids/counts in the vest's custom data, so destroying
+        // a dropped vest can never spill a template as a minted item (#1880).
         for (id, banks) in VEST_IDS.iter().zip(BANKS.iter()) {
             assert_eq!(
                 container_slot_count(id),
-                Some(u32::from(*banks) * HOTBAR_SLOTS as u32 * 2),
-                "tier {id} must register a storage and a filter handler"
+                Some(u32::from(*banks) * HOTBAR_SLOTS as u32),
+                "tier {id} registers its storage slots and no template slots"
             );
+            assert_eq!(container_slot_count(id), slots_for(id));
         }
         assert_eq!(container_slot_count("minecraft:stone"), None);
     }
 
     #[test]
-    fn filter_and_storage_handlers_are_disjoint_with_storage_first() {
-        // One bank: storage slots 0..9, filter templates 9..18.
+    fn template_indices_are_bank_windows_in_their_own_store() {
+        // Storage container slots (0..banks*9) and template indices (0..banks*9)
+        // are the same numbering in two disjoint stores: writing a template can
+        // never occupy or withdraw a container slot.
         assert_eq!(storage_slot(1, 0, 1), Some(0));
         assert_eq!(storage_slot(1, 8, 1), Some(8));
-        assert_eq!(filter_slot(1, 0, 1), Some(9));
-        assert_eq!(filter_slot(1, 8, 1), Some(17));
-        // Bank 2 of 3: storage 9..18, filters 36..45.
+        assert_eq!(template_slot(1, 0, 1), Some(0));
+        assert_eq!(template_slot(1, 8, 1), Some(8));
+        // Bank 2 of 3: storage 9..18, templates 9..18 (in the template store).
         assert_eq!(storage_slot(2, 0, 3), Some(9));
-        assert_eq!(filter_slot(2, 0, 3), Some(36));
-        assert_eq!(filter_slot(3, 8, 3), Some(53));
-        assert_eq!(filter_slot(0, 0, 3), None);
-        assert_eq!(filter_slot(4, 0, 3), None);
+        assert_eq!(template_slot(2, 0, 3), Some(9));
+        assert_eq!(template_slot(3, 8, 3), Some(26));
+        assert_eq!(template_slot(0, 0, 3), None);
+        assert_eq!(template_slot(4, 0, 3), None);
     }
 
     #[test]
-    fn save_writes_templates_to_the_filter_half_and_consumes_no_hotbar_slot() {
+    fn save_writes_templates_by_index_and_consumes_no_hotbar_slot() {
         let hotbar = [stack("minecraft:dirt", 4), None, None];
         let writes = save_plan(&hotbar, 1, 1).unwrap();
-        assert_eq!(writes[0], (9, stack("minecraft:dirt", 4)));
+        assert_eq!(writes[0], (0, stack("minecraft:dirt", 4)));
         assert!(save_source_slots(&hotbar).is_empty());
     }
 
     #[test]
-    fn filter_ids_are_read_from_the_filter_handler_only() {
-        let mut container = vec![None; 18];
-        container[0] = stack("minecraft:stone", 5);
-        container[9] = stack("minecraft:dirt", 2);
+    fn filter_ids_are_read_from_the_templates_only() {
+        let mut templates = vec![None; 9];
+        templates[0] = stack("minecraft:dirt", 2);
+        let mut storage = vec![None; 9];
+        storage[0] = stack("minecraft:stone", 5);
         assert_eq!(
-            filter_ids_of(&container, 1)[0],
+            filter_ids_of(&templates)[0],
             Some("minecraft:dirt".to_owned())
         );
-        assert_eq!(filter_ids_of(&container, 1)[1], None);
-        let storage = storage_half_of(&container, 1);
-        assert_eq!(storage.len(), 9, "only the lower handler is storage");
+        assert_eq!(filter_ids_of(&templates)[1], None);
+        // Storage is never a filter source: its stone names no template.
         assert_eq!(storage[0], stack("minecraft:stone", 5));
         assert_eq!(storage[1], None);
     }
 
-    /// The higher tiers are the artefact's headline content: `maxBanks` 1..5 gives 9/18/27/36/45
-    /// slots in each handler. Bank 5 of a netherite vest is storage 36..45 and filter 81..90 —
-    /// the upper half starts at `banks * 9`, so a bank-5 template is not in bank 1's window.
+    /// The higher tiers are the artefact's headline content: `maxBanks` 1..5 gives
+    /// 9/18/27/36/45 storage slots and the same number of template indices in their
+    /// own store. Bank 5 of a netherite vest is storage 36..45 and templates 36..45 —
+    /// same numbering, disjoint stores, so a bank-5 template is not in bank 1's window
+    /// and never occupies a container slot.
     #[test]
-    fn bank_five_maps_to_its_own_storage_and_filter_offsets() {
+    fn bank_five_maps_to_its_own_storage_and_template_windows() {
         let netherite = VEST_IDS[4];
-        assert_eq!(container_slot_count(netherite), Some(90));
+        assert_eq!(container_slot_count(netherite), Some(45));
         assert_eq!(storage_slot(5, 0, 5), Some(36));
         assert_eq!(storage_slot(5, 8, 5), Some(44));
-        assert_eq!(filter_slot(5, 0, 5), Some(81));
-        assert_eq!(filter_slot(5, 8, 5), Some(89));
-        // `save 5` writes templates into that upper window, not bank 1's.
+        assert_eq!(template_slot(5, 0, 5), Some(36));
+        assert_eq!(template_slot(5, 8, 5), Some(44));
+        // `save 5` writes templates into that template window, not bank 1's.
         let hotbar = [stack("minecraft:dirt", 2), None, None];
         let writes = save_plan(&hotbar, 5, 5).unwrap();
-        assert_eq!(writes[0], (81, stack("minecraft:dirt", 2)));
-        assert_eq!(writes[8], (89, None));
-        // `filter_ids_of` reads the same window, so the bank-5 template is a restock filter.
-        let mut container = vec![None; 90];
-        container[36] = stack("minecraft:stone", 7);
-        container[81] = stack("minecraft:dirt", 2);
-        let filters = filter_ids_of(&container, 5);
+        assert_eq!(writes[0], (36, stack("minecraft:dirt", 2)));
+        assert_eq!(writes[8], (44, None));
+        // `filter_ids_of` reads the templates, so the bank-5 template is a restock
+        // filter while the storage slot at the same index stays real and separate.
+        let mut templates = vec![None; 45];
+        templates[36] = stack("minecraft:dirt", 2);
+        let mut storage = vec![None; 45];
+        storage[36] = stack("minecraft:stone", 7);
+        let filters = filter_ids_of(&templates);
         assert_eq!(filters[36], Some("minecraft:dirt".to_owned()));
-        assert_eq!(storage_half_of(&container, 5).len(), 45);
-        assert_eq!(
-            storage_half_of(&container, 5)[36],
-            stack("minecraft:stone", 7)
-        );
+        assert_eq!(storage.len(), 45);
+        assert_eq!(storage[36], stack("minecraft:stone", 7));
     }
 
     // --- 0.1.6: atomic transfers (#1880 item 5) — receiving capacity is a pure rule ---
@@ -1761,36 +1779,33 @@ mod tests {
     }
 
     /// Save conservation (#1880): writing the hotbar templates must not change the
-    /// withdrawable storage half at all — templates live in the filter half, disjoint
-    /// from storage, so `take` after `save` can never mint a copy.
+    /// withdrawable storage at all — templates are ids/counts in custom data, in a
+    /// store disjoint from the container, so `take` after `save` can never mint a
+    /// copy and destroying the vest spills no template.
     #[test]
     fn save_templates_leave_withdrawable_storage_unchanged() {
-        let mut container: Vec<Option<SlotStack>> = vec![None; 18];
-        container[0] = stack("minecraft:stone", 32);
-        let storage_before = storage_half_of(&container, 1);
+        let mut storage: Vec<Option<SlotStack>> = vec![None; 9];
+        storage[0] = stack("minecraft:stone", 32);
+        let storage_before = storage.clone();
+        let mut templates: Vec<Option<SlotStack>> = vec![None; 9];
         let hotbar = [
             stack("minecraft:diamond", 12),
             None,
             stack("minecraft:dirt", 3),
         ];
         let writes = save_plan(&hotbar, 1, 1).unwrap();
-        for (slot, stack) in writes {
-            container[slot] = stack;
+        for (index, stack) in writes {
+            templates[index] = stack;
         }
         assert_eq!(
-            storage_half_of(&container, 1),
-            storage_before,
-            "save wrote into the filter half only; withdrawable storage is unchanged"
+            storage, storage_before,
+            "save wrote templates only; withdrawable storage is unchanged"
         );
-        let filters = filter_ids_of(&container, 1);
+        let filters = filter_ids_of(&templates);
         assert_eq!(filters[0], Some("minecraft:diamond".to_owned()));
         assert_eq!(filters[1], None);
         assert_eq!(filters[2], Some("minecraft:dirt".to_owned()));
-        let withdrawable: u32 = storage_half_of(&container, 1)
-            .iter()
-            .flatten()
-            .map(|stack| stack.count)
-            .sum();
+        let withdrawable: u32 = storage.iter().flatten().map(|stack| stack.count).sum();
         assert_eq!(
             withdrawable, 32,
             "only the pre-stored stone is withdrawable"
@@ -1832,30 +1847,48 @@ mod tests {
     // --- 0.1.7: tier upgrade carries the container (gap 4) ---
 
     #[test]
-    fn upgrade_carry_keeps_storage_indices_and_moves_filters_to_the_upper_base() {
-        // Leather (1 bank): storage slot 0 holds dirt, filter slots 9 and 17 hold templates.
-        let mut lower: Vec<Option<SlotStack>> = vec![None; 18];
+    fn upgrade_carry_keeps_storage_indices() {
+        // Leather (1 bank): storage slot 0 holds dirt. Storage keeps its index on
+        // the wider upper vest; templates ride their own store (see below).
+        let mut lower: Vec<Option<SlotStack>> = vec![None; 9];
         lower[0] = stack("minecraft:dirt", 7);
-        lower[9] = stack("minecraft:stone", 3);
-        lower[17] = stack("minecraft:diamond", 1);
-        // Iron (2 banks): storage stays at 0, templates move to the iron filter base (18).
-        assert_eq!(
-            upgrade_carry(&lower, 1, 2),
-            Some(vec![(0, 0), (18, 9), (26, 17)])
-        );
+        lower[8] = stack("minecraft:stone", 3);
+        assert_eq!(upgrade_carry(&lower, 1, 2), Some(vec![(0, 0), (8, 8)]));
         // An empty lower vest carries nothing.
-        let empty: Vec<Option<SlotStack>> = vec![None; 18];
+        let empty: Vec<Option<SlotStack>> = vec![None; 9];
         assert_eq!(upgrade_carry(&empty, 1, 2), Some(Vec::new()));
     }
 
     #[test]
+    fn templates_carry_keeps_template_indices_into_the_wider_window() {
+        // Leather templates at indices 0 and 8 ride onto the iron vest at the same
+        // template indices; the new bank's window (9..18) starts empty.
+        let mut lower: Vec<Option<SlotStack>> = vec![None; 9];
+        lower[0] = stack("minecraft:stone", 3);
+        lower[8] = stack("minecraft:diamond", 1);
+        let carried = templates_carry(&lower, 1, 2).unwrap();
+        assert_eq!(carried.len(), 18);
+        assert_eq!(carried[0], stack("minecraft:stone", 3));
+        assert_eq!(carried[8], stack("minecraft:diamond", 1));
+        assert_eq!(carried[9], None);
+        assert_eq!(carried[17], None);
+        // An empty lower vest carries an all-empty upper window.
+        let empty: Vec<Option<SlotStack>> = vec![None; 9];
+        assert_eq!(templates_carry(&empty, 1, 2), Some(vec![None; 18]));
+    }
+
+    #[test]
     fn upgrade_carry_refuses_non_ascending_tiers_and_foreign_widths() {
-        let lower: Vec<Option<SlotStack>> = vec![None; 18];
+        let lower: Vec<Option<SlotStack>> = vec![None; 9];
         assert_eq!(upgrade_carry(&lower, 1, 1), None);
         assert_eq!(upgrade_carry(&lower, 2, 1), None);
-        // Wider than a 1-bank container (18 slots): not this tier's container.
-        let wide: Vec<Option<SlotStack>> = vec![None; 19];
+        // Wider than a 1-bank container (9 slots): not this tier's container.
+        let wide: Vec<Option<SlotStack>> = vec![None; 10];
         assert_eq!(upgrade_carry(&wide, 1, 2), None);
+        assert_eq!(templates_carry(&lower, 1, 1), None);
+        assert_eq!(templates_carry(&lower, 2, 1), None);
+        assert_eq!(templates_carry(&wide, 1, 2), None);
+        assert_eq!(templates_carry(&lower, 0, 2), None);
     }
 
     #[test]
@@ -1928,10 +1961,10 @@ mod tests {
         assert_eq!(filter_menu_rows(5), Some(5));
         assert_eq!(filter_menu_rows(0), None);
         assert_eq!(filter_menu_rows(6), None);
-        assert_eq!(filter_menu_global_slot(0, 1), Some(9));
-        assert_eq!(filter_menu_global_slot(8, 1), Some(17));
-        assert_eq!(filter_menu_global_slot(9, 1), None);
-        assert_eq!(filter_menu_global_slot(44, 5), Some(89));
+        assert_eq!(filter_menu_template_index(0, 1), Some(0));
+        assert_eq!(filter_menu_template_index(8, 1), Some(8));
+        assert_eq!(filter_menu_template_index(9, 1), None);
+        assert_eq!(filter_menu_template_index(44, 5), Some(44));
     }
 
     #[test]

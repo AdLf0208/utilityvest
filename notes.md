@@ -114,10 +114,10 @@ counterfactual is `e2e-filters-selftest.log` (`FAIL: SELFTEST: the filter restoc
 | 5 vest items, models, textures | tested | `ctl give` each id, read back with `ctl inventory`; unknown id refused |
 | 5 shaped recipes | tested | craft in game, assert output id + count, ingredients consumed |
 | body equipment slot (wear/remove) | tested | `/utilityvest wear` -> slot 41 holds vest; `remove` clears it |
-| two item-container halves (9/18/... slots each) | tested | `store`/`take` move a parsed count into/out of the **storage** half; the filter half is written only by `save` and is never withdrawable. 0.1.4 adds the **netherite bank 5** proof: storage 36..45, filter 81..90, `take 44` returns `took 1 from vest slot 44` while `take 45` reports `slot 45 out of range (0..45)` (`tools/e2e-tier.sh`) |
+| storage container (9/18/... slots) + custom-data templates | tested | `store`/`take` move a parsed count into/out of the storage container; templates are ids/counts in `minecraft:custom_data` (`utilityvest_filters`), written only by `save`/filter clicks, never withdrawable and never spilled on destruction (0.1.14 spill leg: ground emerald x0). 0.1.4's **netherite bank 5** proof: storage 36..45, `take 44` returns `took 1 from vest slot 44` while `take 45` reports `slot 45 out of range (0..45)` (`tools/e2e-tier.sh`); pre-0.1.14 container templates are not migrated (filters re-saved once) |
 | higher-tier bank mapping (banks 2..5) | tested (bank 5 in game; 2..4 unit-only) | a worn netherite vest with a dirt-only bank-5 filter restocks dirt `5 -> 0` and leaves stone `6 -> 6`; a fresh netherite vest with no filter moves both; `SELFTEST=1` inverts the moved id and ends `EXIT:1` |
 | save filter templates / load storage | tested | `save 1` writes match-only templates into the filter half and leaves the 7 hotbar dirt; `store` fills storage; `load 1` restores 7 dirt |
-| save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1` |
+| save/take item conservation (#1880) | tested | 12 hotbar diamonds → `/utilityvest save 1` → diamonds stay **12** (template write) → `/utilityvest take 0` → `slot 0 empty`, total still 12; plain-stick control refuses both; `SELFTEST=duplication` inverts the hotbar assertion (expects the old `0`) and ends `EXIT:1`; cursor Swap conservation in both menus + destruction spill (0.1.14, `tools/e2e-duplication.sh`) |
 | restock (separate filter set) | tested | a **worn** vest whose filter half holds only dirt and whose storage is empty: `restock` moves dirt `5 -> 0` and leaves loose stone `6 -> 6`; held-vest save-stone leg leaves dirt `5 -> 5`; `CONTROL=filters` (empty set) moves both; `SELFTEST=filters` inverts the moved id and ends `EXIT:1` |
 | Curios slot / keybinds / radial / filter GUI | partial (0.1.12) | swap (V), restock (X), save/load bank chords (Alt/Ctrl + 1-5), the **filter screen** (R key, click-set template), the **storage screen + use-item open** (right-click held vest: storage standing, filter crouching; vest placement refused as `mayPlace`) and **menu quick-move** (shift-click both directions in storage, vest refused; filter menu moves nothing but clears a template) tested in game (`tools/e2e-keys.sh`, `tools/e2e-restock.sh`, `tools/e2e-screen.sh`, `tools/e2e-inventory.sh`, `tools/e2e-quickmove.sh`, `tools/e2e-clickmodes.sh`); click modes 2/3/4/6 tested in 0.1.13 (see the click-modes section), drag (5) `blocked(ctl-quick-craft-drag)`; radial/wheel `blocked(radial-screen)`; gui-key toggle-close + crouch branch still client-side only (deviation); no Curios |
 | `swap` quick-select | tested | `ctl chat "/utilityvest swap 0"` with a worn vest (body 41) and a held diamond pickaxe: the pickaxe lands in container slot 0 and the old stone lands in the hand; both read with `ctl inventory` |
@@ -494,6 +494,102 @@ byte-identical to the tree apart from the generated `uses.json`).
 `verify-sdk-package.py` 1/1. Changelog 0.1.13: SWAP/THROW/CLONE/PICKUP_ALL in both vest
 menus; drag stays `blocked(ctl-quick-craft-drag)`. Publishable: **yes** — LGPL-3.0-only
 rank 1 with the complete corresponding source in the package (not published in this slice).
+
+## Slice — review fix: cursor Swap duplication + template container spill, PR #1880 item 5 (0.1.14, pin 11cd443)
+
+**Both defects verified in current code before any edit** (0.1.13 head):
+
+1. **Cursor Swap duplication.** `execute_cursor_move`'s `MovePlan::Swap` arm
+   (`src/support.rs`) extracted the slot stack, inserted the carried stack into
+   the slot, and inserted the slot stack onto the cursor **without extracting
+   the carried stack from the cursor**. Measured in game on the 0.1.13 binary
+   (`evidence/utilityvest/duplication-11cd443/e2e-duplication-red3.log`): carried
+   stone x6 clicked onto banked dirt x7 in the storage menu left **stone x6 in
+   the slot AND stone x6 on the cursor (stone total 12, expected 6)**, dirt
+   displaced to the stone's origin slot — `FAIL: cursor Swap did not put the
+   slot stack on the cursor: carried minecraft:stone x6, expected dirt x7
+   (dirt total 7, stone total 12)`, `EXIT:1`. The mode-2 digit SWAP path
+   (`execute_swap_exchange`) already extracted both stacks and was not affected.
+2. **Template container spill.** Filter templates were real `ItemStack`s in the
+   upper half of the vest's `minecraft:container` (registration `2 * banks * 9`),
+   written by `save` and by filter-menu clicks without consuming their sources.
+   The pin spills a destroyed item entity's container contents
+   (`ItemStack.onDestroyed` → `destroyed_container`, `entities.rs:575-586` in the
+   pin), so breaking a dropped vest minted its templates as real items.
+
+**Fix (minimal, per reviewer).** (a) The Swap arm now extracts **both** stacks
+before inserting either, inside the same checked transaction. (b) Templates are
+item ids/counts in the vest stack's `minecraft:custom_data` under
+`utilityvest_filters` (`{templates: [{id, count} | ""]}`, `banks * 9` entries);
+the registered container is storage-only (`banks * 9`, `container_slot_count ==
+slots_for`). `save`/`load`/`restock`, the filter menu (display stacks are built
+fresh from the templates; set/clear writes the custom-data list in one checked
+stack write), and the tier-upgrade carry (storage pairs keep indices; templates
+ride `templates_carry` at the same indices into the wider window) all read/write
+that store. The dead `set_slot` helper (its only callers were template writes)
+was removed. **No migration of pre-0.1.14 container templates:** the affected
+listings (0.1.7–0.1.12) are dropped by the orchestrator; storage contents are
+preserved, filters must be re-saved once (recorded in the package header).
+
+**TDD red -> green.** Unit RED (`duplication-11cd443/unit-red.log`): exit 101 —
+`template_slot`/`templates_carry`/`filter_menu_template_index` missing and
+`filter_ids_of` signature wrong, before any production change. Green on final
+bytes: `test result: ok. 66 passed; 0 failed` (was 65), clippy `-D warnings`
+exit 0, `fmt --check` clean (ladder logs in the same dir; `BUILD_LOCAL=1` for the
+fmt/package steps only, as in prior slices, because the remote fmt step does not
+pull formatted sources back and the package build must copy its archive to the
+port root inside the lease; unit/clippy ran on the remote runner, offscreen e2e
+local by the runner guard).
+
+**In-game proof** (`tools/e2e-duplication.sh`, `--offscreen`, parsed `ctl
+screen`/`ctl inventory`/`ctl entities` only, no screenshot claimed). Rig notes,
+all measured: the client cursor readback lags one click after an
+inventory-slot pickup (inventory leg), so pickups are asserted on loose counts
+and the carried stack is synced with a click on the vest's own refused slot;
+the player is grounded before the drop (a mid-fall drop sends vest and spill
+into the void); destruction is `/damage` on the dropped vest in spectator mode
+(the pin spawns spill with no pickup delay) with `limit=1,sort=nearest` (a bare
+selector also matches overworld ambient items). RED on the 0.1.13 game:
+`e2e-duplication-red.log`/`-red2.log` (rig drafts), `e2e-duplication-red3.log`
+(the defect itself, quoted above); two green-rig drafts on 0.1.14
+(`-default-run1-rigfail.log` filter-leg dirt arithmetic 7+5 merged to x12,
+`-run2/3/4-spillrig.log` spill-selector/grounding iterations — kept, not hidden).
+GREEN: `e2e-duplication-default.log` PASS/`EXIT:0` — storage-menu cursor Swap
+conserved exactly (carried stone x6 onto banked dirt x7 → carried dirt x7, slot
+stone x6, totals dirt 7 / stone 6, persisted through close+`take 0`); filter-menu
+cursor Swap conserved exactly (carried stone x6 onto loose dirt x12 → carried
+dirt x12, slot stone x6, totals 12/6); a menu template-set copied dirt x1 and
+left the cursor dirt x12 untouched (parsed); `save 1` left its emerald x5 source
+loose (parsed); the dropped vest's own entity dump shows `minecraft:container`
+holding only the real stone x3 and `custom_data` holding the templates, and
+destroying it spilled **stone x3, emerald x0** on the ground (parsed entities) —
+the positive control proves the destruction spilled, the zero proves no template
+was minted. Inversions: `SELFTEST=cursor-swap`, `SELFTEST=filter-swap`,
+`SELFTEST=spill` each end `FAIL` + `EXIT:1` (`e2e-duplication-selftest-*.log`).
+Prior legs green on the same 0.1.14 game bytes (fresh logs in
+`duplication-11cd443/prior-*.log`): `e2e.sh` default + `CONTROL=1` +
+`CONTROL=filters` PASS/`EXIT:0`, `SELFTEST=duplication|filters|load` inverted
+`EXIT:1`; screen, inventory, upgrade, tier, quickmove, keys, restock-key and
+atomic defaults PASS with their `SELFTEST` inversions `EXIT:1`; clickmodes
+default PASS on the third run (two `prior-e2e-clickmodes-default-run*-flake.log`
+kept: the documented double-click-window pickup-all flake under slot load —
+dirt conserved in every drifted state, and the same batch's filter-modes
+inversion passed the pickup-all leg; no code path in that leg changed).
+Evidence hygiene: the pre-existing truncated
+`repin-11cd443/e2e-upgrade-selftest.log` (Dec 10, run killed before its trap,
+no verdict) was renamed to `upgrade-selftest-truncated-noexit.log` — contents
+preserved — so the strict log audit measures completed runs:
+`check-e2e-logs.py utilityvest --strict` → `logs=93 ok=93 missing-exit=0
+bad-exit=0`, exit 0; `check-slice.py utilityvest --strict` exit 0.
+
+**Package.** `ports/utilityvest/utilityvest.hmod` — **87,962 bytes**, SHA-256
+`21b82556fd909776bc3e450cc7f94ddbd052104b3ce4d8dc9c13a15dfba85725` (43 entries, no
+packed `Cargo.lock`; build ×2 byte-identical; `verify-sdk-package.py` 1/1 with
+"package matches the tree"). `cargo horizon-mod check` exit 0, `fits --build
+11cd443…` exit 0 ("11cd443 made for"), launcher native-build `Compiling
+utilityvest (1 of 1)` (0.1.14). Publishable: **yes** — LGPL-3.0-only rank 1 with
+the complete corresponding source in the package (not published in this slice;
+orchestrator appends to PR #1880 and drops affected listings 0.1.7–0.1.12).
 
 ## Next slice
 

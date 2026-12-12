@@ -25,7 +25,7 @@ struct Mod {
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
-    /// Declare the five vest items' filter + storage handlers.
+    /// Declare the five vest items' storage containers (templates live in custom data).
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         support::declare(r, &self.menus);
     }
