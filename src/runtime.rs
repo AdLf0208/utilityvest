@@ -113,6 +113,22 @@ pub fn filter_ids_of(templates: &[Option<SlotStack>]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// One bank's nine template entries, sliced out of the whole `banks * 9` template
+/// store: `load` reads the named bank's window, never bank 1's. An out-of-range
+/// bank yields an all-empty window (its caller refuses the bank before acting).
+pub fn bank_templates(
+    bank: u8,
+    banks: u8,
+    templates: &[Option<SlotStack>],
+) -> Vec<Option<SlotStack>> {
+    let Some((start, end)) = bank_range(bank, banks) else {
+        return vec![None; HOTBAR_SLOTS];
+    };
+    (start..end)
+        .map(|index| templates.get(index).cloned().flatten())
+        .collect()
+}
+
 /// Upstream `UVVestCapability.matchFilter`: vests never match; no filters matches everything;
 /// otherwise a stack matches when any filter names the same item id.
 pub fn matches_filter(filters: &[Option<String>], item: &str) -> bool {
@@ -1603,6 +1619,23 @@ mod tests {
             }]
         );
         assert_eq!(load_plan(6, 5, &storage, &templates, &[]), None);
+    }
+
+    /// A named bank's window is what `load` restores: bank 2's templates are the nine
+    /// indices `template_slot(2, ..)` names (9..18), never bank 1's. The pre-fix caller
+    /// handed `load_plan` the whole `banks * 9` store, so `load 2` silently restored
+    /// bank 1's templates (found in game, 2026-12-16).
+    #[test]
+    fn bank_templates_slice_the_named_banks_window() {
+        let mut templates = vec![None; 18];
+        templates[10] = stack("minecraft:dirt", 2);
+        let bank2 = bank_templates(2, 2, &templates);
+        assert_eq!(bank2.len(), HOTBAR_SLOTS);
+        assert_eq!(bank2[1], stack("minecraft:dirt", 2));
+        assert!(
+            bank_templates(1, 2, &templates).iter().all(Option::is_none),
+            "bank 1's window is empty: a load 1 must not see bank 2's dirt"
+        );
     }
 
     #[test]

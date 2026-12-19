@@ -24,7 +24,7 @@ use mod_api::{
 use crate::runtime::{
     BANKS, FilterClick, GUI_KEY_DEFAULT, GUI_KEY_ID, HOTBAR_SLOTS, LOAD_KEY_DEFAULT, LOAD_KEY_ID,
     MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT, SAVE_KEY_ID,
-    SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
+    SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind, bank_templates,
     binding_presses, can_receive, clone_plan, container_slot_count, filter_click, filter_ids_of,
     filter_menu_rows, filter_menu_template_index, gui_key_command, is_clone, is_pickup_all,
     is_swap, is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan, restock_key_command,
@@ -802,7 +802,7 @@ pub fn load(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
         finish_worn(host, player, anchor);
         return "hold a vest".to_owned();
     };
-    let template_stacks = templates_of_stack(&vest_stack, banks);
+    let template_stacks = bank_templates(bank, banks, &templates_of_stack(&vest_stack, banks));
     let hotbar = hotbar_stacks(host, player);
     let plain_hotbar: Vec<Option<SlotStack>> = hotbar
         .iter()

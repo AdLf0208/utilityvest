@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 CLONE=${CLONE:-/home/adlf/Desktop/all_the_mods_10_rust_rewrite}
-PORT=$CLONE/ports/utilityvest
+PORT=${PORT:-$CLONE}
 PIN_BIN=$CLONE/ports/_shared/bin/horizon-11cd443
 CTL=${CTL:-$PIN_BIN/horizon-ctl}
 GAME=${GAME:-}

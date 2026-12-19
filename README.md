@@ -4,9 +4,10 @@ A port of Satherov's [Utility Vest](https://github.com/Satherov/Utility-Vest) (L
 for Horizon (Minecraft Java 26.3, mod API 0.2). Five wearable vest tiers carry a storage
 container plus custom-data filter templates, with hotbar save/load, quick-select swap and restock.
 
-This is version `0.1.4` (the carried content is unchanged; `0.1.1` added the `swap` quick-select,
+This is version `0.1.17` (the carried content is unchanged; `0.1.1` added the `swap` quick-select,
 `0.1.2` closed the item-duplication defect reported on #1880, `0.1.3` restores upstream's
-two-handler data shape, and `0.1.4` adds the bank-5 offset assertion and its in-game proof). See
+two-handler data shape, `0.1.4` adds the bank-5 offset assertion and its in-game proof, and
+`0.1.16`/`0.1.17` map the higher banks and resolve the vest icon's item model). See
 `notes.md` for coverage, evidence and the recorded gaps.
 
 **Multiplayer warning:** the vest carries its contents on the item stack and every `/utilityvest`

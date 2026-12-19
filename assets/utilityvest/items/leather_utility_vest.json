@@ -1,6 +1,6 @@
 {
   "model": {
-    "model": "utilityvest:leather_utility_vest",
+    "model": "utilityvest:item/leather_utility_vest",
     "type": "minecraft:model"
   }
 }
