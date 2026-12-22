@@ -27,6 +27,13 @@ pub const HOTBAR_SLOTS: usize = 9;
 /// The vanilla maximum stack size used by the port's restock planner.
 pub const MAX_STACK: u32 = 64;
 
+/// The offhand slot in `PlayerRef::inventory_slots` numbering (0..35 main, 36..39 feet to
+/// head, 40 offhand, 41 body, 42 saddle; the pin's `native_player_inventory.rs`).
+pub const OFFHAND_SLOT: u32 = 40;
+
+/// The body equipment slot in the same numbering (the port's stand-in for Curios' body slot).
+pub const BODY_SLOT: u32 = 41;
+
 /// One stack as the pure rules see it: an item id and a count (components are carried by the
 /// game glue, which copies real stacks; the planner only needs identity and amount).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +117,22 @@ pub fn filter_ids_of(templates: &[Option<SlotStack>]) -> Vec<Option<String>> {
     templates
         .iter()
         .map(|slot| slot.as_ref().map(|stack| stack.item.clone()))
+        .collect()
+}
+
+/// One bank's nine template entries, sliced out of the whole `banks * 9` template
+/// store: `load` reads the named bank's window, never bank 1's. An out-of-range
+/// bank yields an all-empty window (its caller refuses the bank before acting).
+pub fn bank_templates(
+    bank: u8,
+    banks: u8,
+    templates: &[Option<SlotStack>],
+) -> Vec<Option<SlotStack>> {
+    let Some((start, end)) = bank_range(bank, banks) else {
+        return vec![None; HOTBAR_SLOTS];
+    };
+    (start..end)
+        .map(|index| templates.get(index).cloned().flatten())
         .collect()
 }
 
@@ -520,6 +543,32 @@ pub fn anchor_slot(occupied: &[u32], selected: u32) -> Option<u32> {
     (9..36)
         .find(|slot| *slot != selected && !occupied.contains(slot))
         .or_else(|| (0..36).find(|slot| *slot != selected && !occupied.contains(slot)))
+}
+
+/// The inventory slot `wear` takes its vest from: the main hand first, then the off hand,
+/// then the body slot, then the first vest in slot order.
+///
+/// Upstream `UVVestReference.findFirstAccessible` checks the main hand, the off hand and the
+/// Curios slots in that order; the body equipment slot stands in for Curios here, and
+/// searching plain inventory slots is this port's extension (upstream never looks there, so
+/// a carried vest loses to a worn one exactly as it would upstream).
+pub fn wear_source(slots: &[(u32, SlotStack)], selected: u32) -> Option<u32> {
+    let rank = |slot: u32| {
+        if slot == selected {
+            0
+        } else if slot == OFFHAND_SLOT {
+            1
+        } else if slot == BODY_SLOT {
+            2
+        } else {
+            3
+        }
+    };
+    slots
+        .iter()
+        .filter(|(_, stack)| is_vest(&stack.item))
+        .min_by_key(|(slot, _)| (rank(*slot), *slot))
+        .map(|(slot, _)| *slot)
 }
 
 /// The registered swap keybind's id within this mod (`Registrar::register_key_mapping`).
@@ -1605,6 +1654,23 @@ mod tests {
         assert_eq!(load_plan(6, 5, &storage, &templates, &[]), None);
     }
 
+    /// A named bank's window is what `load` restores: bank 2's templates are the nine
+    /// indices `template_slot(2, ..)` names (9..18), never bank 1's. The pre-fix caller
+    /// handed `load_plan` the whole `banks * 9` store, so `load 2` silently restored
+    /// bank 1's templates (found in game, 2026-12-16).
+    #[test]
+    fn bank_templates_slice_the_named_banks_window() {
+        let mut templates = vec![None; 18];
+        templates[10] = stack("minecraft:dirt", 2);
+        let bank2 = bank_templates(2, 2, &templates);
+        assert_eq!(bank2.len(), HOTBAR_SLOTS);
+        assert_eq!(bank2[1], stack("minecraft:dirt", 2));
+        assert!(
+            bank_templates(1, 2, &templates).iter().all(Option::is_none),
+            "bank 1's window is empty: a load 1 must not see bank 2's dirt"
+        );
+    }
+
     #[test]
     fn swap_uses_an_explicit_slot_or_the_first_empty_one() {
         let storage = [
@@ -2545,5 +2611,48 @@ mod tests {
         let vest_slots: Vec<Option<SlotStack>> =
             vec![Some(SlotStack::new("utilityvest:leather_utility_vest", 1))];
         assert!(pickup_all_plan(Some(&vest), 1, 0, &vest_slots, &[true]).is_empty());
+    }
+
+    fn vest(tier: usize) -> SlotStack {
+        SlotStack::new(VEST_IDS[tier], 1)
+    }
+
+    // --- 0.1.18: wear's source choice (upstream `UVVestReference.findFirstAccessible`) ---
+    //
+    // Upstream finds the vest in the main hand first, then the off hand, then the
+    // Curios slots; the port's body equipment slot 41 stands in for Curios, and
+    // searching plain inventory slots is this port's extension. `wear` must follow
+    // that order instead of taking the first vest in inventory-slot order (which
+    // re-wears the body's own vest when it is the first one numbered).
+    #[test]
+    fn wear_source_prefers_the_main_hand_over_off_hand_body_and_rest() {
+        let slots = vec![(41, vest(0)), (40, vest(1)), (20, vest(2)), (3, vest(3))];
+        assert_eq!(wear_source(&slots, 3), Some(3));
+    }
+
+    #[test]
+    fn wear_source_prefers_the_off_hand_over_the_body() {
+        let slots = vec![(41, vest(0)), (40, vest(1))];
+        assert_eq!(wear_source(&slots, 0), Some(40));
+    }
+
+    #[test]
+    fn wear_source_prefers_the_body_over_other_carried_slots() {
+        let slots = vec![(20, vest(0)), (41, vest(1))];
+        assert_eq!(wear_source(&slots, 0), Some(41));
+    }
+
+    #[test]
+    fn wear_source_falls_back_to_the_first_vest_in_slot_order() {
+        let slots = vec![(30, vest(0)), (10, vest(1))];
+        assert_eq!(wear_source(&slots, 0), Some(10));
+    }
+
+    #[test]
+    fn wear_source_ignores_non_vests_and_answers_none_without_one() {
+        let slots = vec![(0, stone(7)), (41, vest(0))];
+        assert_eq!(wear_source(&slots, 0), Some(41));
+        assert_eq!(wear_source(&[(0, stone(7))], 0), None);
+        assert_eq!(wear_source(&[], 0), None);
     }
 }

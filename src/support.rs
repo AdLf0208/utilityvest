@@ -22,19 +22,17 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    BANKS, FilterClick, GUI_KEY_DEFAULT, GUI_KEY_ID, HOTBAR_SLOTS, LOAD_KEY_DEFAULT, LOAD_KEY_ID,
-    MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT, SAVE_KEY_ID,
-    SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
-    binding_presses, can_receive, clone_plan, container_slot_count, filter_click, filter_ids_of,
-    filter_menu_rows, filter_menu_template_index, gui_key_command, is_clone, is_pickup_all,
-    is_swap, is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan, restock_key_command,
-    restock_plan, save_load_key_command, save_plan, slots_for, storage_click,
+    BANKS, BODY_SLOT, FilterClick, GUI_KEY_DEFAULT, GUI_KEY_ID, HOTBAR_SLOTS, LOAD_KEY_DEFAULT,
+    LOAD_KEY_ID, MenuRegion, Move, RESTOCK_KEY_DEFAULT, RESTOCK_KEY_ID, SAVE_KEY_DEFAULT,
+    SAVE_KEY_ID, SWAP_KEY_DEFAULT, SWAP_KEY_ID, SlotStack, StorageClick, VEST_IDS, VestMenuKind,
+    bank_templates, binding_presses, can_receive, clone_plan, container_slot_count, filter_click,
+    filter_ids_of, filter_menu_rows, filter_menu_template_index, gui_key_command, is_clone,
+    is_pickup_all, is_swap, is_throw, is_vest, load_plan, pickup_all_plan, quick_move_plan,
+    restock_key_command, restock_plan, save_load_key_command, save_plan, slots_for, storage_click,
     storage_menu_global_slot, storage_menu_rows, swap_index, swap_key_command, swap_key_presses,
     swap_plan, templates_carry, throw_plan, upgrade_carry, upgrade_tier, use_open_kind,
+    wear_source,
 };
-
-/// The player body equipment slot in `inventory_slots` numbering (`PlayerRef::set_inventory_slot`).
-const BODY_SLOT: u32 = 41;
 
 /// Declare each vest item's container: `banks * 9` **storage** slots, copied from upstream
 /// `UVRegistry`'s `maxBanks` (1 to 5). Filter templates are item ids/counts in the vest
@@ -582,10 +580,25 @@ pub fn wear(host: &mut dyn ServerHost, player: PlayerRef) -> String {
     let Some(slots) = player.inventory_slots(host) else {
         return "no inventory".to_owned();
     };
-    let Some((from, vest)) = slots
+    // Upstream `UVVestReference.findFirstAccessible` order: main hand, then off hand,
+    // then the worn (Curios/body) vest; plain inventory slots are the port's fallback.
+    let selected = player.selected_slot(host).unwrap_or(0) as u32;
+    let plain: Vec<(u32, SlotStack)> = slots
         .iter()
-        .find(|(_, stack)| is_vest(&stack.item().id(&*host)))
-        .cloned()
+        .map(|(slot, stack)| {
+            (
+                *slot,
+                SlotStack::new(&stack.item().id(&*host), stack.count()),
+            )
+        })
+        .collect();
+    let Some(from) = wear_source(&plain, selected) else {
+        return "no vest held or carried".to_owned();
+    };
+    let Some(vest) = slots
+        .iter()
+        .find(|(slot, _)| *slot == from)
+        .map(|(_, stack)| stack.clone())
     else {
         return "no vest held or carried".to_owned();
     };
@@ -802,7 +815,7 @@ pub fn load(host: &mut dyn ServerHost, player: PlayerRef, bank: u8) -> String {
         finish_worn(host, player, anchor);
         return "hold a vest".to_owned();
     };
-    let template_stacks = templates_of_stack(&vest_stack, banks);
+    let template_stacks = bank_templates(bank, banks, &templates_of_stack(&vest_stack, banks));
     let hotbar = hotbar_stacks(host, player);
     let plain_hotbar: Vec<Option<SlotStack>> = hotbar
         .iter()

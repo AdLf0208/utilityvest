@@ -57,8 +57,35 @@ def main():
     wait(2)
     run("command", f"tp @s {float(x) - 0.5} {y} {float(z) + 0.5}")
     wait(3)
-    print("interact:", run("interact", x, y, z))
-    wait(5)
+    # The table's menu can lag the interact reply (screen readback is one step
+    # behind) or the click can be swallowed right after a previous screen
+    # closes - measured as a hosted flake in run 50468737768 where the next
+    # read saw no menu at all, and again in run 50790847785 where the leftover
+    # inventory screen (it has slots too) passed the old check and then closed.
+    # Require the crafting table's own title and retry the interact otherwise,
+    # closing a stale screen between attempts.
+    def title_of(screen):
+        title = screen.get("title")
+        if isinstance(title, str):
+            return title
+        if isinstance(title, list):
+            return "".join(part.get("text", "") for part in title if isinstance(part, dict))
+        return ""
+
+    screen = None
+    for attempt in range(1, 4):
+        print(f"interact ({attempt}):", run("interact", x, y, z))
+        wait(5)
+        screen = run("screen")
+        if "slots" in screen and title_of(screen) == "Crafting":
+            break
+        try:
+            run("close")
+        except SystemExit:
+            pass
+        wait(3)
+    else:
+        raise SystemExit(f"the crafting table menu did not open: {screen}")
 
     place("minecraft:iron_ingot", ["101", "103", "105", "107"])
     place("utilityvest:leather_utility_vest", ["104"])

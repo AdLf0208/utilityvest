@@ -50,7 +50,7 @@
 # package. Credit: Satherov <https://github.com/Satherov/Utility-Vest>.
 id = "utilityvest"
 name = "Utility Vest"
-version = "0.1.14"
+version = "0.1.18"
 description = """Utility Vest for Horizon: five wearable vest tiers with a storage container and custom-data filter templates, hotbar save/load, tool quick-select swap and restock. It carries the five items, their recipes and tags, registers the vest's storage container, and exposes the wear/store/take/save/load/restock/swap actions through `/utilityvest` commands, with registered keybinds for swap (V), restock (X) and the save/load bank chords (hold Alt or Control and press 1-5). `save` writes match-only templates (item ids and counts) into the vest's custom data and leaves the hotbar intact; `take` reads only storage, so no copy can be minted, and destroying a vest spills only its real stored items, never a template. Every transfer is acting-player-scoped and atomic: the vest acted on must sit in the acting player's own inventory, and a transfer whose destination cannot receive the whole count is refused before anything moves. Tier upgrades carry the lower vest's storage and templates onto the upgraded stack. Multiplayer warning: the vest carries its contents on the item stack and its commands stay at permission level 0 as personal convenience, not secure shared storage; restrict those commands at the proxy if your server needs to."""
 authors = ["Satherov", "AdLf0208"]
 api = "0.2"
@@ -59,5 +59,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
